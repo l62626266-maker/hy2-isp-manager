@@ -92,17 +92,6 @@ grep -Fq 'INSTALL_SESSION=' hy2-manager && grep -Fq '已恢复非敏感安装进
 grep -Fq 'SOCKS5 测试失败，是否重新输入' hy2-manager && pass "SOCKS failure retry path" || fail "SOCKS failure retry path"
 
 # Node inventory must remain independent: deleting ISP cannot hide Direct.
-command rm -rf "$NODE_DIR"; mkdir -p "$NODE_DIR" "$EXPORT_DIR" "$HYSTERIA_DIR"
-printf 'direct-uri\n' >"$EXPORT_DIR/direct.txt"; printf 'isp-uri\n' >"$EXPORT_DIR/isp1.txt"
-printf 'direct-config\n' >"$HYSTERIA_DIR/direct.yaml"; printf 'isp-config\n' >"$HYSTERIA_DIR/isp1.yaml"
-save_node direct direct HY2-Direct 443 443 hy2m-direct.service "$HYSTERIA_DIR/direct.yaml" "$EXPORT_DIR/direct.txt" normal
-save_node isp1 isp HY2-ISP-Full 8443 8443 hy2m-isp1.service "$HYSTERIA_DIR/isp1.yaml" "$EXPORT_DIR/isp1.txt" normal
-TEST_CONFIRM=no
-confirm() { [[ $TEST_CONFIRM == yes ]]; }
-systemctl() { return 0; }
-view_before=$(show_nodes)
-[[ $view_before == *HY2-Direct* && $view_before == *HY2-ISP-Full* ]] && pass "show Direct and ISP independently" || fail "show Direct and ISP independently"
-TEST_CONFIRM=yes
 # Keep destructive tests in this fixture. Never back up or remove real units.
 make_backup() { return 0; }
 rm() {
@@ -113,6 +102,17 @@ rm() {
   done
   command rm "${args[@]}"
 }
+rm -rf "$NODE_DIR"; mkdir -p "$NODE_DIR" "$EXPORT_DIR" "$HYSTERIA_DIR"
+printf 'direct-uri\n' >"$EXPORT_DIR/direct.txt"; printf 'isp-uri\n' >"$EXPORT_DIR/isp1.txt"
+printf 'direct-config\n' >"$HYSTERIA_DIR/direct.yaml"; printf 'isp-config\n' >"$HYSTERIA_DIR/isp1.yaml"
+save_node direct direct HY2-Direct 443 443 hy2m-direct.service "$HYSTERIA_DIR/direct.yaml" "$EXPORT_DIR/direct.txt" normal
+save_node isp1 isp HY2-ISP-Full 8443 8443 hy2m-isp1.service "$HYSTERIA_DIR/isp1.yaml" "$EXPORT_DIR/isp1.txt" normal
+TEST_CONFIRM=no
+confirm() { [[ $TEST_CONFIRM == yes ]]; }
+systemctl() { return 0; }
+view_before=$(show_nodes)
+[[ $view_before == *HY2-Direct* && $view_before == *HY2-ISP-Full* ]] && pass "show Direct and ISP independently" || fail "show Direct and ISP independently"
+TEST_CONFIRM=yes
 remove_node <<<'isp1' >/dev/null
 [[ -r $NODE_DIR/direct.env && ! -e $NODE_DIR/isp1.env ]] && pass "deleting ISP preserves Direct state" || fail "deleting ISP preserves Direct state"
 TEST_CONFIRM=no
