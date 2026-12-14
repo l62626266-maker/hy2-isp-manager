@@ -1,26 +1,36 @@
-# HY2 ISP Manager
+# HY2 ISP Manager · v0.5.1
 
-一个面向普通用户的 Hysteria 2 终端管理器，重点解决：
-
-- 普通公网 VPS 与 NAT/端口映射 VPS；
-- HY2 直连节点；
-- 以有认证 ISP SOCKS5 为**全局、失败关闭**出口的 HY2 节点；
-- Let’s Encrypt HTTP-01 与 Cloudflare DNS-01；
-- v2rayN URI、终端二维码、状态、诊断、备份和安全卸载。
-
-> **v0.5.0-dev 开发版**，基于 v0.4.0。菜单 5 一次导出全部节点，菜单 16 分别设置混淆和端口跳跃。两项默认关闭，升级管理器不会改变已有节点。尚未发布正式版。
+在 Linux VPS 上管理 Hysteria 2 直连和 ISP SOCKS5 全局节点。支持普通公网与 NAT 映射、自动申请证书、按节点设置混淆与端口跳跃。**已有节点只装管理器即可，不需要重建。**
 
 ## 快速开始
 
-拿到经过核对的完整项目包后，在包含 `install.sh` 和 `hy2-manager` 的目录里执行 **`sudo bash install.sh`**。安装器先核对同目录管理器的 SHA256，再打开菜单。之后输入 **`sudo hy2m`** 即可。老命令 `hy2-manager` 继续有效。
+**安装一次，以后输入 `hy`。** 非 root 用户用 `sudo hy`。输入数字后回车，`0` 返回或退出。确认操作输入 `1`，直接回车默认取消。老命令 `hy2m`、`hy2-manager` 仍可用。如果系统已占用 `hy`，安装器保留原命令，改用 `hy2m`。
 
-- **全新系统**：建议先做快照。安装菜单后选 1，准备域名、DNS 和可用 UDP 端口。仅第一次安装节点时才会安装依赖和核心；默认不改网络参数和 Swap。
-- **已有节点**：不要重装节点。用 `sudo bash install.sh --install-only` 只装管理器，再运行 `sudo hy2m check`。端口变更或更换密钥后，客户端不会自动更新。
-- **只想预览**：下面的命令默认只打印版本、菜单帮助。已有标准安装时也可运行 `check`。不从移动分支直接执行脚本。没有 v0.5.0 正式 tag 时不要单独下载 `install.sh` 执行远程安装。
+**已下载完整包**：核对来源，在解压目录运行 `sha256sum -c SHA256SUMS`，通过后执行 `sudo bash install.sh`。
+
+**在线安装**：先审查 [固定版本安装器](https://github.com/l62626266-maker/hy2-isp-manager/blob/628d4a9d6cdeaeae2762eb8102d4057f1c18b616/install.sh)。在有 curl、Bash、Python 3.10+ 的目标服务器复制整行，下载成功后才执行。安装器校验管理器版本和 SHA256，再打开首页。这里只安装管理器，不自动安装或重启节点。
+
+```bash
+x=$(curl -qfsS https://raw.githubusercontent.com/l62626266-maker/hy2-isp-manager/628d4a9d6cdeaeae2762eb8102d4057f1c18b616/install.sh) && sudo bash -c "$x"
+```
+
+| 首页 | 做什么 |
+|---|---|
+| 1 | 新机器首次安装；已有节点一次显示全部链接；安装中断但已有证书记录时补建直连 |
+| 2 | 请求复制全部链接到本机剪贴板（终端需支持 OSC 52） |
+| 3 | 选择普通、混淆、端口跳跃或两项都开，默认普通 |
+| 4 | 高级管理，保留原来的 1–16 项 |
+| 5 | 二维码、TXT、YAML、旧节点、指定端口等 |
+| 6 | 看服务、混淆、跳跃、监听端口和导出端口，不显示密码 |
+
+- **新机器**：先做快照。准备好域名、DNS 和可用的 UDP 端口，首页选 1。普通公网和证书验证方式可按回车接受建议；域名、必要的凭据和实际映射仍需本人填写。
+- **已有节点**：不要重装。先选 6 查看状态；用 5 → 8 试用另一个已配置的固定端口。客户端实测通过后，可用 4 → 11 → 6 校正默认导出端口。不会重启节点或改防火墙。
+- **只装管理器，不打开菜单**：在完整包目录执行 `sudo bash install.sh --install-only`。只用旧版的在线更新功能升级时不会自动创建新快捷命令，运行一次上面的安装器即可补齐。
+- 安装器和摘要来自同一上游，不能代替独立签名。不要直接执行移动分支上的脚本。
 
 ### 固定提交预览或安装
 
-在 Linux 上以 root 执行。先审查 [本次管理器源码](https://github.com/l62626266-maker/hy2-isp-manager/blob/ad5af1b3b57afb4f32fb44e368a76a0bb3aa2728/hy2-manager)。保留 `mode=preview` 只读预览；**需要安装这个开发版管理器时**，将第一行参数改成 `mode=install`。校验失败立即退出。两种模式都不替换 HY2 核心。
+在 Linux 上以 root 执行。先审查 [管理器源码](https://github.com/l62626266-maker/hy2-isp-manager/blob/3ba48bf85927b6faf036a713aeb76161b075a9fb/hy2-manager)。保留 `mode=preview` 只打印版本和帮助；需要安装时改成 `mode=install`。两种模式都不替换 HY2 核心。
 
 ```bash
 (
@@ -28,8 +38,8 @@
   set -eu
   f=$(mktemp)
   trap 'rm -f -- "$f"' EXIT
-  curl -qfsSL --proto '=https' --proto-redir '=https' --max-time 60 'https://raw.githubusercontent.com/l62626266-maker/hy2-isp-manager/ad5af1b3b57afb4f32fb44e368a76a0bb3aa2728/hy2-manager' -o "$f"
-  printf '%s  %s\n' '91ecfb55c9a86b2698fbd6f74ea4cbe29df0dd53e1d8fb06c4acccebdf2b1b29' "$f" | sha256sum -c -
+  curl -qfsSL --proto '=https' --proto-redir '=https' --max-time 60 'https://raw.githubusercontent.com/l62626266-maker/hy2-isp-manager/3ba48bf85927b6faf036a713aeb76161b075a9fb/hy2-manager' -o "$f"
+  printf '%s  %s\n' '671a884ed3cbb00b11192f92e684a76876437c53af108f640fc3810b590807b5' "$f" | sha256sum -c -
   bash -n "$f"
   if [ "$mode" = install ]; then
     bash "$f" install-self
@@ -41,9 +51,9 @@
 )
 ```
 
-## 菜单 5：一次导出全部节点
+## 首页 1 和 5：一次导出全部节点
 
-最简单的办法是运行 **`sudo hy2m export`**，在自己的终端确认一次，按直连、isp1、isp2… 的顺序显示，每行一个链接。复制这些行，在 v2rayN 使用「从剪贴板导入批量 URL」。不用逐个点确认。
+在自己的终端输入 **`hy` → 1 → 1**（或 `sudo hy export`，确认一次），按直连、isp1、isp2… 排列，每行一条。复制到 v2rayN，使用「从剪贴板导入批量 URL」。
 
 | 菜单 | 命令 | 用途 |
 |---|---|---|
@@ -54,14 +64,17 @@
 | 5 → 5 | `hy2m export direct --format yaml` | 保存 `/root/hy2-export/client-direct.yaml`，原生客户端配置，含跳跃间隔、本地 SOCKS5 监听 127.0.0.1:10808 |
 | 5 → 6 | 菜单操作 | 保留原先逐个查看、旧版兼容节点和二维码 |
 | 5 → 7 | `hy2m export --copy` | 请求支持 OSC 52 的终端把所有链接写入本机剪贴板。需要终端允许写入；无效时改用 5 → 1 |
+| 5 → 8 | `hy export direct --public-port 8443` | 只为本次导出指定一个已配置的固定公网 UDP 端口，不改变默认值。不可用于 NAT 或跳跃模式 |
 
 - `direct` 可以换为 `isp1` 等托管节点 ID。不含本工具接管前的旧版兼容节点。批量导出遇到文件不全、配置冲突或中断记录时整批停止，不输出半份结果。
 - 导出含凭据，每次必须在终端确认一次，不接受 `--yes`。请勿截图、上传或在共享终端操作。TXT 和 YAML 仅 root 可读，确认后覆盖同名文件。它们是快照，改设置后需重新导出；复制后注意剪贴板历史、云同步和终端日志。
 - v2rayN 格式使用固定公网端口和 `mport` 范围。原生格式把范围放在地址的端口位置。启用混淆的链接才带 `obfs=salamander` 和独立密码。两种链接都不承诺能传递跳跃时间；请核对客户端的端口范围、核心支持及时间设置，需要精确间隔时请使用原生 YAML。
 
-## 菜单 16：每个节点单独选择传输模式
+## 首页 3：每个节点单独选择传输模式
 
-默认不启用上述功能。运行 `sudo hy2m mode` 选择节点和模式，或选择下列**其中一条**，不要连续执行所有示例。操作前会显示更改范围，确认后才生效。
+只有一个托管节点时自动选中。输入 1 普通、2 混淆、3 跳跃、4 两项都开。混淆密钥回车保留或生成，端口范围和间隔可接受建议值。命令行用 `sudo hy mode`，或选择下列**其中一条**。提交前显示影响范围，改变服务端配置会短暂重启该节点。
+
+**旧配置**：状态读取实际配置，不把网络类型当成传输模式。支持识别无专用注释、缩进和字段符合规范的单段 Salamander 配置；旧链接恰好缺少两项混淆参数时，按配置在内存中补全。显示/复制不改原文件。部分缺失、参数冲突、重复字段或不支持的格式停止导出。替换或移除无标记混淆必须本人交互确认，不能用 `--yes`。状态显示不代表运行中已加载，仍要用真实客户端连接。
 
 | 模式 | 示例（root） | 效果 |
 |---|---|---|
@@ -106,7 +119,7 @@
 
 ## 已有节点：只更新管理器
 
-请解压可信来源的完整版本包，进入包含 `install.sh` 和 `hy2-manager` 的目录。先查看脚本，核对来自可信渠道的校验值，准备好 VPS 控制台。此版本是开发分支的预览版，尚未发布 v0.5.0 正式版。
+请解压可信来源的完整版本包，进入包含 `install.sh` 和 `hy2-manager` 的目录。先查看脚本，核对来自可信渠道的校验值，准备好 VPS 控制台。
 
 ```bash
 bash -n install.sh && bash -n hy2-manager
@@ -118,7 +131,7 @@ sudo hy2-manager check-update
 
 不要选“全新安装”。上述安装步骤只升级管理器；不会重装节点或重启 HY2，也不会替你把已有核心升级到 2.14.0。管理器备份在 `/opt/hy2-isp-manager/.hy2-manager-backups/`。已有自定义版管理器请先自行保留副本。需要 Python 3.10+、curl、Bash 和 systemd；更新功能仅支持标准安装路径。
 
-## 菜单 11：更新与恢复
+## 首页 4 → 11：更新与恢复
 
 | 操作 | 对应命令 | 注意事项 |
 |---|---|---|
@@ -138,7 +151,7 @@ sudo hy2-manager check-update
 
 ### 双端口与客户端验证
 
-例如服务配置已是 `listen: :443,8443`，但旧版管理器显示内外端口均为 443。先在 v2rayN 确认 8443 可以连接，再运行 `sudo hy2-manager sync-port direct 8443`。这会保留内部 443，只把已有记录和导出链接的公网端口改成 8443，二维码随之更新。不自动改远程客户端。对于 NAT，请先核对服务商的端口映射。
+例如服务配置已是 `listen: :443,8443`，但旧版管理器显示内外端口均为 443。先在 v2rayN 确认 8443 可以连接，再运行 `sudo hy2-manager sync-port direct 8443`。这会保留内部 443，只把已有记录和导出链接的公网端口改成 8443，二维码随之更新。不自动改远程客户端。对于 NAT，请先核对服务商的端口映射。 校正与节点运维共用最近一次快照；写入后会复核，失败尝试回滚。要撤销最近一次校正，可用 `hy restore direct`。已有 TXT、YAML 快照不随设置自动刷新。
 
 使用支持 QUIC 的 PowerShell 7.4+，在自己的电脑上运行（替换成自己的域名）：
 
@@ -161,7 +174,7 @@ sudo hy2-manager check-update
 - 菜单动作在隔离子进程运行，深层错误不会把整个菜单退出到 root shell；
 - 全新安装会以 root-only 断点文件保存域名、模式、公网 IP、证书方式和邮箱等非敏感进度；断点文件不保存 Cloudflare Token 或 SOCKS5 密码。DNS-01 成功续期仍需使用单独的 root-only Cloudflare 凭据文件。
 
-## 傻瓜式菜单
+## 首页 4：高级菜单（保留原编号）
 
 ```text
 1. 全新安装
@@ -180,7 +193,7 @@ sudo hy2-manager check-update
 14. 节点运维 / 统计 / 防火墙
 15. 测试 VPS 出口延迟
 16. 节点模式 / 混淆 / 端口跳跃
-0. 退出
+0. 返回首页
 ```
 
 命令行方式：
@@ -342,7 +355,7 @@ hy2m tune restore                    # 撤回本工具本次主机改动
 
 ## 测试
 
-离线测试：`python3 -B tests/maintenance.py`、`python3 -B tests/operations.py` 和 `python3 -B tests/modes.py`。覆盖升级与回滚、主机和节点运维、模式切换、端口占用、密码校验、导出和敏感信息保护。
+64 项离线测试：`python3 -B tests/maintenance.py`、`python3 -B tests/operations.py` 和 `python3 -B tests/modes.py`。覆盖升级与回滚、主机和节点运维、模式切换、端口占用、密码校验、导出和敏感信息保护。
 
 其他测试：
 
@@ -351,7 +364,7 @@ bash tests/run.sh
 shellcheck -x hy2-manager install.sh tests/run.sh
 ```
 
-`tests/linux-lifecycle.sh` 和 `tests/transport-smoke.py` 仅供 GitHub 托管的一次性环境使用，不要在生产 VPS 运行。前者演练真实管理器安装、节点恢复、核心升级与故障回退。后者使用独立网络命名空间、临时证书和真实 HY2 客户端/服务端，在回环地址验证四种配置、代理数据往返及跳跃间隔后的通信，并用 .NET 校验 v2rayN 链接字段。这不等同于在具体版本的 v2rayN 图形界面上验收。
+`tests/linux-lifecycle.sh` 和 `tests/transport-smoke.py` 仅供 GitHub 托管的一次性环境使用，不要在生产 VPS 运行。前者演练真实管理器 0.5.0 → 0.5.1 升级、回退与重复安装、节点恢复、核心升级与故障回退。后者使用独立网络命名空间、临时证书和真实 HY2 客户端/服务端，在回环地址验证四种配置、无标记混淆的双端口临时导出、代理数据往返及跳跃间隔后的通信，并用 .NET 校验 v2rayN 链接字段。这不等同于在具体版本的 v2rayN 图形界面上验收。
 
 以下项目必须使用一次性 VPS 或快照进行真实集成测试：
 
