@@ -2,10 +2,10 @@
 set -Eeuo pipefail
 umask 077
 
-readonly VERSION="v0.5.1"
-readonly MANAGER_REF="3ba48bf85927b6faf036a713aeb76161b075a9fb"
+readonly VERSION="v0.5.2"
+readonly MANAGER_REF="v0.5.2"
 readonly REPO="l62626266-maker/hy2-isp-manager"
-readonly MANAGER_SHA256="671a884ed3cbb00b11192f92e684a76876437c53af108f640fc3810b590807b5"
+readonly MANAGER_SHA256="306ec9e641b7d03d8d95a16bd67be2edc2ff4ca71a8d1775c604d31aad6975f9"
 
 die() { printf '错误：%s\n' "$*" >&2; exit 1; }
 [[ ${EUID:-$(id -u)} -eq 0 ]] || die "请使用 root 运行。"

@@ -31,14 +31,14 @@ jobs:
       - name: Pinned Hysteria config smoke test
         run: bash tests/hysteria-config-smoke.sh
       - name: Prepare isolated transport tests
-        if: github.event_name == 'push' && github.ref == 'refs/heads/release-v0.5.1' && runner.environment == 'github-hosted'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/release-v0.5.2' && runner.environment == 'github-hosted'
         run: sudo apt-get install -y --no-install-recommends nftables qrencode
       - name: Disposable systemd install, core upgrade and rollback
-        if: github.event_name == 'push' && github.ref == 'refs/heads/release-v0.5.1' && runner.environment == 'github-hosted'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/release-v0.5.2' && runner.environment == 'github-hosted'
         timeout-minutes: 8
         run: sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME bash tests/linux-lifecycle.sh --disposable
       - name: Native HY2 client and server in a loopback-only namespace
-        if: github.event_name == 'push' && github.ref == 'refs/heads/release-v0.5.1' && runner.environment == 'github-hosted'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/release-v0.5.2' && runner.environment == 'github-hosted'
         timeout-minutes: 3
         run: sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME unshare --net python3 -I -B tests/transport-smoke.py
       - name: Secret-pattern guard

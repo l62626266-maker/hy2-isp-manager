@@ -72,8 +72,8 @@ class Maintenance(unittest.TestCase):
     def test_installer_matches_distribution(self):
         installer = (ROOT/'install.sh').read_text('utf-8')
         self.assertIn('readonly MANAGER_SHA256="'+sha(MANAGER.read_bytes())+'"', installer)
-        self.assertEqual(self.m.version('manager', MANAGER), 'v0.5.1')
-        self.assertIn('readonly VERSION="v0.5.1"', installer)
+        self.assertEqual(self.m.version('manager', MANAGER), 'v0.5.2')
+        self.assertIn('readonly VERSION="v0.5.2"', installer)
         self.assertNotIn('\r', MANAGER.read_bytes().decode())
 
     def test_stable_numeric_and_components(self):
@@ -96,8 +96,8 @@ class Maintenance(unittest.TestCase):
             with self.assertRaises(m.Problem):
                 self.original_source('core','v2.14.0',data)
         m.fetch = Mock(return_value=(ROOT/'install.sh').read_text('utf-8'))
-        url, expected = self.original_source('manager','v0.5.1',{})
-        self.assertTrue(url.endswith('/v0.5.1/hy2-manager'))
+        url, expected = self.original_source('manager','v0.5.2',{})
+        self.assertTrue(url.endswith('/v0.5.2/hy2-manager'))
         self.assertEqual(expected,sha(MANAGER.read_bytes()))
         with self.assertRaises(m.Problem):
             self.original_source('manager','v0.3.1',{})
@@ -217,7 +217,7 @@ class Maintenance(unittest.TestCase):
     def test_manager_remote_upgrade_and_syntax_failure(self):
         m=self.m
         data=MANAGER.read_bytes()
-        m.release.return_value=('v0.5.1',{})
+        m.release.return_value=('v0.5.2',{})
         m.source.return_value=('url',sha(data))
         m.fetch.side_effect=lambda url, path:path.write_bytes(data)
         m.command=Mock(side_effect=m.Problem('bash -n'))

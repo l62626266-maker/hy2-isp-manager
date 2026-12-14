@@ -115,12 +115,19 @@ def main():
                 state=before[1]
                 try:
                     paths[0].write_bytes(config)
+                    # Confirm once via a pty, never write the private transcript to logs.
+                    checkset=subprocess.run(['script','-qec','/usr/local/bin/hy export direct --candidates',
+                                              '/dev/null'],input=b'1\n',stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=12)
+                    check(checkset.returncode==0 and b'HY2CHECK/1 ' in checkset.stdout,'client export failed')
+                    offers=[v for v in checkset.stdout.splitlines() if v.startswith(b'hysteria2://')]
+                    check(len(offers)==2 and b':38445/' in offers[0] and b':38446/' in offers[1],'wrong candidates')
                     result=subprocess.run(['script','-qec','/usr/local/bin/hy export direct --public-port 38446 --txt',
                                            '/dev/null'],input=b'1\n',stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=12)
                     check(result.returncode==0,'legacy export failed')
                     uri=(m.EXPORT/'hy2-direct-v2rayn.txt').read_bytes()
                     check(tuple(p.read_bytes() for p in paths)==(config,state,before[2]),'temporary export changed node')
                     check(b'@example.invalid:38446/' in uri and b'&obfs=salamander&obfs-password=' in uri,'missing legacy fields')
+                    check(offers[1]==uri.strip(),'candidate must match authenticated port export')
                     state=state.replace(b'PUBLIC_PORT=38445',b'PUBLIC_PORT=38446')
                 finally:
                     paths[0].write_bytes(before[0])

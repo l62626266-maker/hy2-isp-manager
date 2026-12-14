@@ -4,7 +4,7 @@ set -Eeuo pipefail
 umask 077
 
 readonly APP_NAME="HY2 ISP Manager"
-readonly APP_VERSION="0.5.1"
+readonly APP_VERSION="0.5.2"
 readonly APP_DIR="${HY2M_APP_DIR:-/opt/hy2-isp-manager}"
 readonly STATE_DIR="${HY2M_STATE_DIR:-/etc/hy2-isp-manager}"
 readonly NODE_DIR="$STATE_DIR/nodes"
@@ -476,6 +476,7 @@ create_direct() {
   save_node direct direct HY2-Direct "$listen_port" "$public_port" "$service" "$config" "$uri_file" "$mode"
   if [[ $mode == nat ]]; then warn "请确认服务商控制台已有：公网 UDP $public_port → 内部 UDP $listen_port"; fi
   ok "直连节点已创建。默认普通模式；可在首页 3 调整混淆和端口跳跃。"
+  warn '服务已在本机启动，电脑能否连通尚未验证。首页 7 查看电脑实测方法。'
 }
 
 read_socks() {
@@ -578,6 +579,7 @@ create_isp() {
   if [[ $mode == nat ]]; then warn "请确认服务商控制台已有：公网 UDP $public_port → 内部 UDP $listen_port"; fi
   [[ $SOCKS_UDP == supported ]] || warn "该 ISP SOCKS5 不支持 UDP；网页 TCP/HTTPS 通常可用，必须使用 UDP 的应用可能失败。"
   ok "ISP 全局节点已创建（普通模式，首页 3 可调整）；配置只定义 ISP outbound，不会故障回退到 VPS。"
+  warn '服务已在本机启动，电脑能否连通尚未验证。首页 7 查看电脑实测方法。'
   unset SOCKS_PASS
 }
 
@@ -678,6 +680,7 @@ status_all() {
     esac
     printf '%s %s\n域名: %s\n网络类型: %s\n\n' "$APP_NAME" "$APP_VERSION" "$DOMAIN" "$network"
   else domain=$(legacy_domain || true); printf '%s %s\n%s\n\n' "$APP_NAME" "$APP_VERSION" "现有兼容节点视图${domain:+；域名: $domain}"; fi
+  printf '公网连通性：本机未验证。服务启动不等于电脑能连通；请用首页 7。\n'
   for f in "$NODE_DIR"/*.env; do
     unset ID NAME SERVICE LISTEN_PORT PUBLIC_PORT CONFIG HOP_RANGE HOP_INTERVAL
     # shellcheck disable=SC1090
@@ -686,7 +689,7 @@ status_all() {
     ports=$(configured_ports "${CONFIG:-}")
     maintenance describe "${ID:-}" || warn '无法读取传输配置，不能据此判断功能是否开启。'
     if [[ $ports == *,* && -z ${HOP_RANGE:-} ]]; then
-      printf '  服务端 UDP=%s；默认导出=%s。临时换端口选 5 → 8，校正记录选 4 → 11 → 6。\n' "$ports" "$PUBLIC_PORT"
+      printf '  服务端 UDP=%s；默认导出=%s。电脑测端口选 7；临时导出选 5 → 8。\n' "$ports" "$PUBLIC_PORT"
     fi
     found=$((found + 1))
   done
@@ -1223,9 +1226,11 @@ def switch(kind, action, yes, local=None):
     print(f'{kind} {new} 已生效。' + ('请从外部客户端复测公网 UDP。' if active else '请重新打开菜单。'))
 
 
-def sync_port(node, port, yes):
+def sync_port(node, port, yes, expected=None):
     need(re.fullmatch(NODE_ID,node) and 1 <= port <= 65535,'节点或端口无效')
-    node_change('sync-port',node,str(port),yes)
+    if expected is not None:
+        need(not yes and re.fullmatch('[0-9a-f]{64}',expected),'电脑校正须交互确认，不能使用 --yes')
+    node_change('sync-port',node,str(port),yes,expected_state=expected)
 
 
 def plan_sync(node,port,config,state,uri,fields):
@@ -1254,7 +1259,7 @@ def health_report():
         print(f'{unit}: UDP ' + (','.join(map(str,ports)) if len(ports)<=8 else
               f'{min(ports)} 等 {len(ports)} 个端口（详情见 hy2m status）'))
     need(healthy(active), '托管进程、UDP 监听或转发规则异常')
-    print('服务和本机端口检查通过；公网 UDP 请使用外部设备单独验证。')
+    print('本机服务和端口检查通过。公网连通性：本机未验证，请在电脑使用 hy-check.cmd（首页 7）。')
     cert = CONFIG/'tls/fullchain.pem'
     key = CONFIG/'tls/privkey.pem'
     trusted(key)
@@ -1801,11 +1806,31 @@ def export_consent(message):
         raise Problem('请在交互终端中确认导出') from None
 
 
-def export_nodes(target=None,fmt='v2rayn',txt=False,qr=False,copy=False,port=None):
+def probe_state(node,files):
+    # An optimistic concurrency token, not proof of connectivity or authorization.
+    marker=':'.join([node]+fingerprint(files))
+    return hashlib.sha256(marker.encode('ascii')).hexdigest()
+
+
+def candidate_links(parts,fixed,span,key,state):
+    need(not span,'跳跃节点请用原生客户端实测，不尝试扫描跳跃范围')
+    ports=[parts.port]
+    if b'NETWORK_MODE=normal' in state.splitlines():
+        ports.extend(p for p in expand_ports(fixed) if p!=parts.port)
+    need(1<=len(ports)<=8,'最多核对 8 个已配置的固定公网端口')
+    links=[render_link(parts,'',key)]
+    for port in ports[1:]:
+        links.append(render_link(export_port(parts,fixed,'',state,port),'',key))
+    return links
+
+
+def export_nodes(target=None,fmt='v2rayn',txt=False,qr=False,copy=False,port=None,candidates=False):
     need(target in (None,'all') or re.fullmatch(NODE_ID,target), '无效节点 ID')
     one=target not in (None,'all')
     need(fmt in ('v2rayn','native','yaml'), '导出格式无效')
     need(port is None or one, '临时导出端口需指定一个节点')
+    need(not candidates or (one and port is None and not (txt or qr or copy) and fmt=='v2rayn'),
+         '电脑实测只允许一个节点，不能和其他导出选项一起使用')
     if copy:
         need(not txt and not qr and fmt!='yaml','剪贴板只支持链接，不能和 TXT、二维码同时使用')
         need(sys.stdout.isatty() and os.getenv('TERM')!='dumb','复制需要交互终端，不支持重定向')
@@ -1833,6 +1858,10 @@ def export_nodes(target=None,fmt='v2rayn',txt=False,qr=False,copy=False,port=Non
         destination='复制到本机剪贴板（OSC 52），将覆盖现有内容，注意剪贴板同步和历史'
     if port is not None:
         destination+=f'，仅本次使用 UDP {port}，不修改默认值'
+    if candidates:
+        destination='发送给本次电脑实测（仅已配置的固定公网端口，不更改节点）'
+    else:
+        destination+='。公网连通性本机未验证（首页 7）；混淆变更后请重新导入'
     export_consent(f'将 {len(nodes)} 个节点{destination}')
     links,notes=[],[]
     for name in nodes:
@@ -1841,6 +1870,11 @@ def export_nodes(target=None,fmt='v2rayn',txt=False,qr=False,copy=False,port=Non
         config,state,uri=(p.read_bytes() for p in paths)
         need(b'ID='+name.encode() in state.splitlines(),'节点记录与文件名不一致')
         parts,fixed,span,seconds,key=managed_link(config,state,uri)
+        if candidates:
+            links=candidate_links(parts,fixed,span,key,state)
+            code=probe_state(name,(config,state,uri))
+            print(f'HY2CHECK/1 {code} {len(links)}',*links,sep='\n',flush=True)
+            return
         parts=export_port(parts,fixed,span,state,port)
         links.append(render_link(parts,span,key,fmt=='native'))
         if span:
@@ -2016,10 +2050,13 @@ def fingerprint(files):
     return [hashlib.sha256(data).hexdigest() for data in files]
 
 
-def node_change(action,node,param,yes,opts=None):
+def node_change(action,node,param,yes,opts=None,expected_state=None):
     paths=node_paths(node)
     unit='hy2m-'+node+'.service'
     before=tuple(p.read_bytes() for p in paths)
+    if expected_state is not None:
+        need(action=='sync-port' and not yes and secrets.compare_digest(expected_state,probe_state(node,before)),
+             '测试后节点已变动，请重新检测，不修改记录')
     folder=NODES.parent/'recovery'
     trusted(folder.parent,True,True)
     if folder.exists():
@@ -2140,6 +2177,8 @@ def main():
     parser.add_argument('--qr',action='store_true')
     parser.add_argument('--copy',action='store_true')
     parser.add_argument('--public-port',type=int)
+    parser.add_argument('--candidates',action='store_true')
+    parser.add_argument('--if-state')
     a = parser.parse_args()
     need(os.geteuid() == 0, '请使用 root')
     os.umask(0o077)
@@ -2153,12 +2192,14 @@ def main():
         raise Problem('已有维护操作正在进行') from None
     need(a.action=='mode' or (a.interval is None and a.span is None and not a.custom_key and not a.new_key),
          '模式参数只能用于 mode')
-    need(a.action=='export' or not (a.format or a.txt or a.qr or a.copy or a.public_port is not None), '导出参数只能用于 export')
+    need(a.action=='export' or not (a.candidates or a.format or a.txt or a.qr or a.copy or a.public_port is not None),
+         '导出参数只能用于 export')
+    need(a.action=='sync-port' or a.if_state is None,'--if-state 仅用于客户端校正')
     need(not a.preview or a.action=='tune', '--preview 只适用于网络调优')
     if a.action=='export':
         need(a.port is None and not a.yes,'导出必须交互确认一次，不支持 --yes')
         need(a.txt or a.format=='yaml' or sys.stdout.isatty(), '链接仅在交互终端显示，请使用 --txt 安全保存')
-        export_nodes(a.target,a.format or 'v2rayn',a.txt,a.qr,a.copy,a.public_port)
+        export_nodes(a.target,a.format or 'v2rayn',a.txt,a.qr,a.copy,a.public_port,a.candidates)
         return
     if a.action=='describe':
         need(a.port is None, '参数错误')
@@ -2170,7 +2211,7 @@ def main():
         return
     if a.action == 'sync-port':
         need(a.target and re.fullmatch('[0-9]{1,5}',a.port or ''), '用法：sync-port direct 8443')
-        sync_port(a.target, int(a.port), a.yes)
+        sync_port(a.target, int(a.port), a.yes,a.if_state)
         return
     if a.action=='stats' and a.port is None:
         statistics(a.target)
@@ -2432,6 +2473,18 @@ mode_menu() {
   maintenance mode "$node" "$mode" "${options[@]}"
 }
 
+client_help() {
+  printf '%s\n' \
+    '电脑到节点的 UDP 连通性：本机未验证。只在 VPS 上测不出你的电脑能否连接。' \
+    '1. 在自己的 Windows 电脑下载正式版附件 hy-check-windows.zip，核对后解压。' \
+    '   https://github.com/l62626266-maker/hy2-isp-manager/releases/tag/v0.5.2' \
+    '2. 双击 hy-check.cmd，输入自己的 SSH 别名，确认后自动测试该节点已配置的固定端口。' \
+    '3. 复制推荐链接，在 v2rayN 按 Ctrl+V 导入。混淆变更后旧链接需重新导入。' \
+    '4. 测通后可另行确认校正默认导出，保留原监听，不重启节点。' \
+    '不用电脑工具：选 5 → 8 分别导出已配置的固定端口，在客户端做真连接测试。' \
+    '跳跃模式请用原生客户端；NAT 只核对已登记的公网映射。'
+}
+
 main_menu() {
   local c label
   reminders
@@ -2442,7 +2495,7 @@ main_menu() {
     fi
     c=$(choose "$APP_NAME $APP_VERSION" '只需输入数字，0 退出' \
       1 "$label" 2 '复制全部节点链接' 3 '混淆和端口跳跃' \
-      4 '高级管理（更新、备份、诊断）' 5 '二维码和其他导出' 6 '查看状态' 0 '退出') || return 0
+      4 '高级管理（更新、备份、诊断）' 5 '二维码和其他导出' 6 '查看状态' 7 '电脑测端口 / 连不上怎么办' 0 '退出') || return 0
     case $c in
       1)
         if [[ $label == '首次安装节点' ]]; then run_menu_action initial_install
@@ -2456,6 +2509,7 @@ main_menu() {
          continue ;;
       5) run_menu_action export_menu ;;
       6) run_menu_action status_all ;;
+      7) run_menu_action client_help ;;
       0) return 0 ;;
     esac
     if is_tty; then read -r -p '按回车返回首页……' || return 0; fi
@@ -2501,6 +2555,7 @@ $APP_NAME $APP_VERSION
 用法：
   sudo hy                                # 数字首页；hy2m、hy2-manager 仍然可用
   sudo hy export direct --public-port 8443   # 仅本次选择已验证端口
+  sudo hy probe                          # 如何从电脑检测真实连通性，不是在 VPS 自测
   sudo hy2m                              # 主菜单
   sudo hy2m export [all|direct|isp1]     # 一次确认，显示链接，默认全部
   sudo hy2m export --txt                # 全部导出为 root 专用 TXT
@@ -2559,6 +2614,7 @@ main() {
       else
         shift; maintenance export "$@"
       fi ;;
+    probe) client_help ;;
     env|check|test|port|passwd|restore|quic|stats|health|check-update|upgrade|rollback|sync-port) maintenance "$@" ;;
     install-self) install_self ;; install) initial_install ;; create-direct) create_direct ;; add-isp) create_isp ;; replace-isp) replace_isp ;; status) status_all ;; diagnose) diagnose ;; backup) make_backup ;; remove-node) remove_node ;; uninstall) uninstall_all ;; menu) main_menu ;; *) usage; exit 2 ;;
   esac

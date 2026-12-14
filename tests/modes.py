@@ -247,6 +247,95 @@ class Modes(OperationsFixture):
         config=self.before[0].replace(b':443\n',b':443,8443\n')
         self.cfg.write_bytes(config+b'obfs:\n  type: salamander\n  salamander:\n    password: '+value+b'\n'+extra)
 
+    def offers(self):
+        stream=io.StringIO()
+        with contextlib.redirect_stdout(stream):
+            self.m.export_nodes('direct',candidates=True)
+        header,*links=stream.getvalue().splitlines()
+        version,token,count=header.split()
+        self.assertEqual(version,'HY2CHECK/1')
+        self.assertEqual(int(count),len(links))
+        self.assertEqual(token,self.m.probe_state('direct',self.files()))
+        return token,links
+
+    def test_candidates_old_obfs_uses_all_fixed_ports_default_first(self):
+        self.legacy()
+        before=self.files()
+        _,links=self.offers()
+        self.assertEqual([urlsplit(x).port for x in links],[443,8443])
+        self.assertTrue(all(self.query(x)['obfs-password']==['Example_key.42'] for x in links))
+        self.assertTrue(all(self.query(x)['insecure']==['0'] for x in links))
+        self.assertEqual(before,self.files())
+        self.m.export_consent.assert_called_once()
+        self.m.restart.assert_not_called()
+
+    def test_candidates_public_nat_only(self):
+        self.state.write_bytes(self.before[1].replace(b'normal',b'nat').replace(b'PUBLIC_PORT=443',b'PUBLIC_PORT=18181'))
+        self.export.write_bytes(self.before[2].replace(b':443/',b':18181/'))
+        _,links=self.offers()
+        self.assertEqual([urlsplit(x).port for x in links],[18181])
+
+    def test_candidates_reject_port_hopping_and_large_sets(self):
+        self.mode('both','25000-25010')
+        with self.assertRaisesRegex(self.m.Problem,'跳跃'):
+            self.offers()
+        self.change('restore')
+        self.cfg.write_bytes(self.before[0].replace(b':443\n',b':443,1443,2443,3443,4443,5443,6443,7443,8443\n'))
+        with self.assertRaises(self.m.Problem):
+            self.offers()
+
+    def test_candidate_options_consent_and_pending(self):
+        m=self.m
+        for opts in [dict(target='all'),dict(target=None),dict(fmt='yaml'),dict(txt=True),dict(qr=True),dict(copy=True),dict(port=443)]:
+            with self.assertRaises(m.Problem):
+                m.export_nodes(**{'target':'direct','candidates':True,**opts})
+        m.export_consent.assert_not_called()
+        m.export_consent.side_effect=m.Problem('cancel')
+        with self.assertRaisesRegex(m.Problem,'cancel'):
+            self.offers()
+        m.export_consent.side_effect=None
+        pending=m.NODES.parent/'recovery'/'direct.pending'
+        pending.parent.mkdir()
+        pending.write_bytes(b'pending')
+        with self.assertRaisesRegex(m.Problem,'中断'):
+            self.offers()
+        self.assertNotIn('hysteria2://',self.output.getvalue())
+
+    def test_probe_sync_valid_confirmation_preserves_service_and_can_restore(self):
+        self.legacy()
+        m=self.m
+        before=self.files()
+        token,links=self.offers()
+        with patch.object(m,'approve') as approve:
+            m.sync_port('direct',8443,False,token)
+            approve.assert_called_once()
+            self.assertFalse(approve.call_args.args[1])
+        self.assertEqual(self.export.read_text('ascii').strip(),links[1])
+        next_token,next_offers=self.offers()
+        self.assertNotEqual(token,next_token)
+        self.assertEqual([urlsplit(x).port for x in next_offers],[8443,443])
+        self.change('restore')
+        self.assertEqual(before,self.files())
+        m.restart.assert_not_called()
+
+    def test_probe_sync_stale_or_unattended_never_writes(self):
+        self.legacy()
+        m=self.m
+        original=self.files()
+        token,_=self.offers()
+        with self.assertRaises(m.Problem):
+            m.sync_port('direct',8443,True,token)
+        for path,data in zip(self.paths,original):
+            path.write_bytes(data+b'\n')
+            changed=self.files()
+            with patch.object(m,'approve') as prompt, self.assertRaisesRegex(m.Problem,'重新检测'):
+                m.sync_port('direct',8443,False,token)
+            prompt.assert_not_called()
+            self.assertEqual(changed,self.files())
+            path.write_bytes(data)
+        self.assertFalse((m.NODES.parent/'recovery').exists())
+        m.restart.assert_not_called()
+
     def test_unmarked_status_and_export(self):
         m=self.m
         m.describe_node('direct')
