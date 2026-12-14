@@ -30,7 +30,8 @@ render_isp_config 38444 111111111111111111111111111111111111111111111111 isp_all
 smoke() {
   local cfg=$1 log=$2 code
   set +e
-  timeout 3s "$tmp/hysteria" server -c "$cfg" >"$log" 2>&1
+  awk '/^listen: :/ {sub(/^listen: :/,"listen: 127.0.0.1:")} {print}' "$cfg" >"$tmp/loopback.yaml"
+  timeout 3s "$tmp/hysteria" server -c "$tmp/loopback.yaml" >"$log" 2>&1
   code=$?
   set -e
   [[ $code -eq 124 ]]

@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# Disposable hosted CI only. Never run on a VPS. Test node and statistics are loopback-only.
+# shellcheck disable=SC1091,SC2034
+set -Eeuo pipefail
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted &&
+   ${GITHUB_EVENT_NAME:-} == push && ${EUID} == 0 && $1 == --disposable ]] || exit 2
+cd "$(dirname "$0")/.."
+unit=hy2m-direct.service
+for path in /opt/hy2-isp-manager /etc/hy2-isp-manager /etc/hysteria-hy2m /root/hy2-export \
+            /etc/systemd/system/$unit /etc/systemd/system/$unit.d /var/lib/hysteria /usr/local/bin/hy2m; do
+  [[ ! -e $path && ! -L $path ]] || exit 3
+done
+if id hysteria >/dev/null 2>&1; then exit 3; fi
+bash install.sh --install-only
+cli=/usr/local/bin/hy2m
+[[ $($cli version) == 0.4.0 ]]
+$cli env >/dev/null
+export HY2M_SOURCE_ONLY=1 HY2M_HYSTERIA_VERSION=v2.12.2
+# shellcheck source=../hy2-manager
+source ./hy2-manager
+unset HY2M_SOURCE_ONLY
+trap 'systemctl stop "$unit" 2>/dev/null || true; cleanup' EXIT
+ensure_layout
+install_hysteria
+openssl req -x509 -newkey rsa:2048 -nodes -days 35 -subj '/CN=example.invalid' \
+  -addext 'subjectAltName=DNS:example.invalid' -keyout "$TLS_DIR/privkey.pem" \
+  -out "$TLS_DIR/fullchain.pem" >/dev/null 2>&1
+chgrp hysteria "$TLS_DIR"/*.pem
+chmod 640 "$TLS_DIR"/*.pem
+cfg=$HYSTERIA_DIR/direct.yaml
+uri=$EXPORT_DIR/hy2-direct.txt
+key=$(openssl rand -hex 24)
+write_common_config 38445 "$key" >"$cfg"
+chgrp hysteria "$cfg"; chmod 640 "$cfg"
+printf 'hysteria2://%s@example.invalid:38445/?sni=example.invalid&insecure=0#test\n' "$key" >"$uri"
+unset key
+save_node direct direct HY2-Direct 38445 38445 "$unit" "$cfg" "$uri" normal
+# Render each restart's configuration with an explicit loopback bind, never expose a proxy port.
+write_service "$unit" 'HY2 test only' /var/lib/hysteria/fixture.yaml
+cat >"$HYSTERIA_DIR/loopback.awk" <<'AWK'
+/^listen: :38445$/ { $0="listen: 127.0.0.1:38445"; ok++ }
+{ print >"/var/lib/hysteria/fixture.yaml" }
+END { if (ok!=1) exit 1 }
+AWK
+chgrp hysteria "$HYSTERIA_DIR/loopback.awk"; chmod 640 "$HYSTERIA_DIR/loopback.awk"
+mkdir "/etc/systemd/system/$unit.d"
+cat >"/etc/systemd/system/$unit.d/local.conf" <<EOF
+[Service]
+ExecStartPre=/usr/bin/awk -f $HYSTERIA_DIR/loopback.awk $cfg
+UMask=0077
+Restart=no
+EOF
+systemctl daemon-reload
+systemctl start "$unit"
+sleep 2
+$cli health
+pid=$(systemctl show "$unit" -p MainPID --value)
+bash install.sh --install-only
+[[ $(systemctl show "$unit" -p MainPID --value) == "$pid" ]]
+# Install an independently hash-checked second release into the fixture's staging directory.
+(
+  export HY2M_SOURCE_ONLY=1 HY2M_HYSTERIA_VERSION=v2.14.0 HY2M_HYSTERIA_BIN="$APP_DIR/candidate/hysteria"
+  bash -c 'source ./hy2-manager; install_hysteria'
+)
+python3 -I -B - <<'PY'
+from pathlib import Path
+from types import ModuleType
+m = ModuleType('fixture')
+text = Path('/opt/hy2-isp-manager/hy2-manager').read_text(encoding='utf-8')
+exec(compile(text.split("<<'HY2_UPDATE_PY'\n",1)[1].split('\nHY2_UPDATE_PY\n',1)[0], 'installed', 'exec'),vars(m))
+old = m.TARGET['core']
+assert m.version('core',old)=='v2.12.2'
+candidate = m.APP/'candidate/hysteria'
+# Replace only the release lookup/transport: both binaries are already verified and local.
+m.release = lambda kind: ('v2.14.0',{})
+m.source = lambda *args: (str(candidate), m.digest(candidate))
+m.fetch = m.shutil.copyfile
+m.switch('core','upgrade',True)
+assert m.version('core',old)=='v2.14.0' and m.healthy(m.units())
+PY
+$cli stats direct on --yes
+$cli stats direct | grep -q '在线 0'
+$cli stats direct off --yes
+previous=$(sha256sum "$uri")
+$cli passwd direct --yes
+[[ $(sha256sum "$uri") != "$previous" ]]
+$cli restore direct --yes
+[[ $(sha256sum "$uri") == "$previous" ]]
+$cli quic direct latency --yes
+$cli restore direct --yes
+$cli back core --yes
+$cli health
+python3 -I -B - <<'PY'
+from pathlib import Path
+from types import ModuleType
+m = ModuleType('fixture')
+text = Path('/opt/hy2-isp-manager/hy2-manager').read_text(encoding='utf-8')
+exec(compile(text.split("<<'HY2_UPDATE_PY'\n",1)[1].split('\nHY2_UPDATE_PY\n',1)[0], 'installed', 'exec'),vars(m))
+old = m.TARGET['core']
+assert m.version('core',old)=='v2.12.2'
+# Failure injection right at the swap boundary; the normal CLI has no such option.
+fail = old.parent/'bad-fixture'
+m.shutil.copy2('/usr/bin/false',fail)
+try:
+    m.swap('core',fail,m.units())
+except m.Problem as e:
+    assert '已恢复原程序' in str(e)
+else:
+    raise AssertionError('expected failed service')
+assert m.version('core',old)=='v2.12.2' and m.healthy(m.units())
+PY
+$cli health
+printf 'Disposable systemd lifecycle passed.\n'

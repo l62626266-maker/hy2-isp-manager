@@ -2,16 +2,19 @@
 set -Eeuo pipefail
 umask 077
 
-readonly VERSION="v0.3.0"
+readonly VERSION="v0.4.0"
 readonly REPO="l62626266-maker/hy2-isp-manager"
-readonly MANAGER_SHA256="2612a7ba1907a592834f4c6bfa0f77a0992b07d0652d48b505543df77372951d"
+readonly MANAGER_SHA256="fba5c0dd6c96893ef1845010409b4dd29b37bf9a81b9b9213c5547dd4c06f59f"
 
 die() { printf '错误：%s\n' "$*" >&2; exit 1; }
 [[ ${EUID:-$(id -u)} -eq 0 ]] || die "请使用 root 运行。"
 for cmd in curl sha256sum mktemp install python3; do command -v "$cmd" >/dev/null 2>&1 || die "缺少命令：$cmd"; done
 
+[[ $# -eq 0 || ( $# -eq 1 && $1 == --install-only ) ]] || die "用法：bash install.sh [--install-only]"
+python3 -I -B -c 'import sys; sys.exit(sys.version_info < (3, 10))' || die "需要 Python 3.10 或更新版本。"
 tmp=$(mktemp)
-trap 'rm -f "$tmp"' EXIT INT TERM
+trap 'rm -f -- "$tmp"' EXIT
+trap 'exit 130' INT TERM HUP
 
 # Local repository execution is useful for review and development. Piped/release
 # installation always downloads the immutable tagged manager and checks SHA-256.
@@ -32,4 +35,6 @@ actual=$(sha256sum "$tmp"); actual=${actual%% *}
 
 bash -n "$tmp"
 bash "$tmp" install-self
-if [[ ${1:-} != --install-only ]]; then exec /usr/local/sbin/hy2-manager menu; fi
+rm -f -- "$tmp"
+trap - EXIT
+if [[ ${1:-} != --install-only ]]; then exec /usr/local/bin/hy2m menu; fi

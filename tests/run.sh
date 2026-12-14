@@ -68,7 +68,15 @@ grep -Fq 'PUBLIC_PORT' hy2-manager && grep -Fq 'LISTEN_PORT' hy2-manager && pass
 grep -Fq 'sha256sum "$binary"' hy2-manager && pass "Hysteria checksum verification" || fail "Hysteria checksum verification"
 grep -Fq 'systemd-detect-virt --container' hy2-manager && pass "restricted container detection" || fail "restricted container detection"
 if grep -Fq 'sysctl --system' hy2-manager; then fail "must not reapply unrelated sysctl files"; else pass "no global sysctl replay"; fi
-grep -Fq 'try_network_sysctl net.core.rmem_max 16777216' hy2-manager && pass "conservative QUIC buffer attempt" || fail "conservative QUIC buffer attempt"
+if grep -Eq 'configure_network|try_network_sysctl|mkswap|/etc/fstab' hy2-manager; then fail "no silent host tuning"; else pass "no silent host tuning"; fi
+for platform in debian:12 debian:13 ubuntu:22.04 ubuntu:24.04 ubuntu:26.04; do
+  for arch in x86_64 aarch64 arm64; do
+    check "supported $platform $arch" supported_platform "${platform%:*}" "${platform#*:}" "$arch"
+  done
+done
+if supported_platform debian 11 arm64 || supported_platform ubuntu 24.04 i686; then fail 'unsupported platform'; else pass 'unsupported platform'; fi
+if valid_port 08443 || valid_port 18446744073709551617; then fail "ambiguous port"; else pass "ambiguous port"; fi
+grep -Fq 'bbrProfile: standard' <<<"$cfg" && pass "default QUIC profile" || fail "default QUIC profile"
 grep -Fq 'if ! is_restricted_container' hy2-manager && grep -Fq 'restricted container blocks CLONE_NEWNS' hy2-manager && pass "restricted container systemd compatibility" || fail "restricted container systemd compatibility"
 grep -Fq 'NoNewPrivileges=true' hy2-manager && grep -Fq 'CapabilityBoundingSet=' hy2-manager && pass "service baseline hardening retained" || fail "service baseline hardening retained"
 grep -Fq "qrencode -t ANSIUTF8 || true" hy2-manager && pass "qrencode reads URI from stdin" || fail "qrencode reads URI from stdin"
@@ -95,6 +103,16 @@ systemctl() { return 0; }
 view_before=$(show_nodes)
 [[ $view_before == *HY2-Direct* && $view_before == *HY2-ISP-Full* ]] && pass "show Direct and ISP independently" || fail "show Direct and ISP independently"
 TEST_CONFIRM=yes
+# Keep destructive tests in this fixture. Never back up or remove real units.
+make_backup() { return 0; }
+rm() {
+  local arg
+  local -a args=()
+  for arg in "$@"; do
+    [[ $arg == /etc/systemd/system/* ]] || args+=("$arg")
+  done
+  command rm "${args[@]}"
+}
 remove_node <<<'isp1' >/dev/null
 [[ -r $NODE_DIR/direct.env && ! -e $NODE_DIR/isp1.env ]] && pass "deleting ISP preserves Direct state" || fail "deleting ISP preserves Direct state"
 TEST_CONFIRM=no

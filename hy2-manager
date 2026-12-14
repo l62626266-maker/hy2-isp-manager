@@ -4,7 +4,7 @@ set -Eeuo pipefail
 umask 077
 
 readonly APP_NAME="HY2 ISP Manager"
-readonly APP_VERSION="0.3.0"
+readonly APP_VERSION="0.4.0"
 readonly APP_DIR="${HY2M_APP_DIR:-/opt/hy2-isp-manager}"
 readonly STATE_DIR="${HY2M_STATE_DIR:-/etc/hy2-isp-manager}"
 readonly NODE_DIR="$STATE_DIR/nodes"
@@ -16,8 +16,7 @@ readonly HYSTERIA_VERSION="${HY2M_HYSTERIA_VERSION:-v2.14.0}"
 readonly HYSTERIA_BIN="${HY2M_HYSTERIA_BIN:-$APP_DIR/bin/hysteria}"
 readonly MANAGER_STATE="$STATE_DIR/manager.env"
 readonly CF_CREDENTIALS="$STATE_DIR/cloudflare.ini"
-readonly SYSCTL_FILE="${HY2M_SYSCTL_FILE:-/etc/sysctl.d/99-hy2-manager.conf}"
-readonly SWAP_FILE="${HY2M_SWAP_FILE:-/swapfile-hy2m}"
+
 readonly FIREWALL_STATE="$STATE_DIR/firewall.rules"
 readonly INSTALL_SESSION="$STATE_DIR/install-session.env"
 readonly LEGACY_CONFIG="${HY2M_LEGACY_CONFIG:-/etc/hysteria/config.yaml}"
@@ -46,7 +45,7 @@ require_root() { [[ ${EUID:-$(id -u)} -eq 0 ]] || die "请使用 root 运行：s
 require_systemd() { if ! command -v systemctl >/dev/null || [[ ! -d /run/systemd/system ]]; then die "需要正在运行的 systemd。"; fi; }
 require_cmd() { command -v "$1" >/dev/null 2>&1 || die "缺少命令：$1"; }
 
-valid_port() { [[ $1 =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 )); }
 valid_domain() { [[ $1 =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]]; }
 valid_ipv4() { local IFS=. p n=0; read -r -a p <<<"$1"; ((${#p[@]} == 4)) || return 1; for n in "${p[@]}"; do [[ $n =~ ^[0-9]{1,3}$ ]] && ((10#$n <= 255)) || return 1; done; }
 valid_host() { [[ -n $1 && $1 != *[[:space:]/]* ]]; }
@@ -151,21 +150,26 @@ ensure_inventory_dependencies() {
   fi
 }
 
+supported_platform() {
+  case "$1:$2" in
+    debian:12|debian:13|ubuntu:22.04|ubuntu:24.04|ubuntu:26.04) ;;
+    *) return 1 ;;
+  esac
+  case "$3" in x86_64|aarch64|arm64) return 0 ;; *) return 1 ;; esac
+}
+
 os_check() {
   [[ -r /etc/os-release ]] || die "无法识别操作系统。"
   # shellcheck disable=SC1091
   source /etc/os-release
-  case "${ID:-}:${VERSION_ID:-}" in
-    debian:12|debian:13|ubuntu:22.04|ubuntu:24.04) ;;
-    *) die "支持 Debian 12/13、Ubuntu 22.04/24.04；当前是 ${PRETTY_NAME:-unknown}。" ;;
-  esac
-  case "$(uname -m)" in x86_64|aarch64|arm64) ;; *) die "不支持的架构：$(uname -m)" ;; esac
+  supported_platform "${ID:-}" "${VERSION_ID:-}" "$(uname -m)" ||
+    die "支持 Debian 12/13、Ubuntu 22.04/24.04/26.04，amd64/arm64。当前：${PRETTY_NAME:-unknown} $(uname -m)。"
 }
 
 install_packages() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
-  apt-get install -y --no-install-recommends bash ca-certificates certbot curl dnsutils iproute2 jq openssl python3 qrencode whiptail
+  apt-get install -y --no-install-recommends bash ca-certificates certbot curl dnsutils iproute2 jq openssl procps python3 qrencode whiptail
 }
 
 install_hysteria() {
@@ -178,8 +182,8 @@ install_hysteria() {
   asset="hysteria-linux-$arch"; base="https://github.com/apernet/hysteria/releases/download/app/$HYSTERIA_VERSION"
   hashes=$(mktemp); binary=$(mktemp); cleanup_files+=("$hashes" "$binary")
   log "下载并校验 Hysteria $HYSTERIA_VERSION ($arch)……"
-  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 "$base/hashes.txt" -o "$hashes"
-  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 "$base/$asset" -o "$binary"
+  curl -qfsSL --proto '=https' --proto-redir '=https' --max-time 120 --tlsv1.2 --retry 3 "$base/hashes.txt" -o "$hashes"
+  curl -qfsSL --proto '=https' --proto-redir '=https' --max-time 120 --tlsv1.2 --retry 3 "$base/$asset" -o "$binary"
   expected=$(awk -v n="build/$asset" '$2==n{print $1; exit}' "$hashes")
   [[ $expected =~ ^[0-9a-f]{64}$ ]] || die "官方 hashes.txt 中找不到 $asset。"
   actual=$(sha256sum "$binary"); actual=${actual%% *}; [[ $actual == "$expected" ]] || die "Hysteria SHA256 校验失败。"
@@ -196,11 +200,17 @@ ensure_layout() {
 }
 
 make_backup() {
-  local stamp target items=()
-  stamp=$(date +%Y%m%d-%H%M%S); target="$BACKUP_DIR/hy2m-$stamp.tar.gz"
+  local stamp target p items=()
+  stamp=$(date +%Y%m%d-%H%M%S)
   mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
-  for p in "$STATE_DIR" "$HYSTERIA_DIR" /etc/systemd/system/hy2m-direct.service /etc/systemd/system/hy2m-isp*.service; do [[ ! -e $p ]] || items+=("${p#/}"); done
-  if ((${#items[@]})); then (cd / && tar -czf "$target" "${items[@]}"); chmod 600 "$target"; ok "备份：$target"; fi
+  for p in "$STATE_DIR" "$HYSTERIA_DIR" "$EXPORT_DIR" /etc/systemd/system/hy2m-direct.service /etc/systemd/system/hy2m-isp*.service; do [[ ! -e $p ]] || items+=("${p#/}"); done
+  if ((${#items[@]})); then
+    target=$(mktemp "$BACKUP_DIR/hy2m-$stamp-XXXXXX.tar.gz")
+    if ! tar -C / -czf "$target" "${items[@]}" || ! tar -tzf "$target" >/dev/null; then
+      rm -f -- "$target"; die "备份或校验失败，操作停止。"
+    fi
+    chmod 600 "$target"; ok "备份：$target"
+  fi
 }
 
 public_port_free() {
@@ -227,20 +237,38 @@ port_free() {
   fi
   return 0
 }
+ufw_active() {
+  command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active'
+}
 open_firewall() {
-  local port=$1 proto=$2 rule
+  local port=$1 proto=$2 rule status
   rule="$port/$proto"
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
-    if ufw status | awk '{print $1}' | grep -Fxq "$rule"; then return; fi
-    ufw allow "$rule" >/dev/null
-    printf '%s\n' "$rule" >>"$FIREWALL_STATE"; chmod 600 "$FIREWALL_STATE"
+  if ufw_active; then
+    status=$(LC_ALL=C ufw status)
+    if awk '{print $1}' <<<"$status" | grep -Fxq "$rule"; then
+      warn "已有 $rule 规则，未覆盖，请核实放行情况。"; return 0
+    fi
+    LC_ALL=C ufw allow "$rule" comment 'hy2m' >/dev/null
+    if ! LC_ALL=C ufw status | awk -v r="$rule" '$1==r && $2=="ALLOW" && $NF=="hy2m" {ok=1} END{exit !ok}'; then
+      warn "未能确认本工具的 UFW 规则，请手动核对。"; return 1
+    fi
+    if ! grep -Fxq "$rule" "$FIREWALL_STATE" 2>/dev/null; then
+      if ! printf '%s\n' "$rule" >>"$FIREWALL_STATE"; then
+        ufw --force delete allow "$rule" >/dev/null
+        die '记录防火墙规则失败，已撤回。'
+      fi
+    fi
+    chmod 600 "$FIREWALL_STATE"
   fi
 }
 close_firewall() {
   local port=$1 proto=$2 rule tmp
   rule="$port/$proto"
   [[ -r $FIREWALL_STATE ]] && grep -Fxq "$rule" "$FIREWALL_STATE" || return 0
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then ufw --force delete allow "$rule" >/dev/null 2>&1 || true; fi
+  if ! ufw_active || ! LC_ALL=C ufw status | awk -v r="$rule" '$1==r && $2=="ALLOW" && $NF=="hy2m" {ok=1} END{exit !ok}'; then
+    warn "UFW 未启用或 $rule 不含本工具标记，不自动删除。"; return 0
+  fi
+  ufw --force delete allow "$rule" >/dev/null
   tmp=$(mktemp); cleanup_files+=("$tmp"); grep -Fxv "$rule" "$FIREWALL_STATE" >"$tmp" || true; install -o root -g root -m 600 "$tmp" "$FIREWALL_STATE"
 }
 
@@ -248,40 +276,7 @@ is_restricted_container() {
   command -v systemd-detect-virt >/dev/null 2>&1 || return 1
   systemd-detect-virt --container >/dev/null 2>&1
 }
-try_network_sysctl() {
-  local key=$1 value=$2 file=$3
-  if sysctl -w "$key=$value" >/dev/null 2>&1; then printf '%s = %s\n' "$key" "$value" >>"$file"; return 0; fi
-  warn "宿主机不允许修改 $key，已跳过。"; return 1
-}
-configure_network() {
-  local mem_kb swap_mb=0 applied=0 tmp
-  if is_restricted_container; then
-    rm -f "$SYSCTL_FILE"
-    warn "检测到 LXC/LXD/OpenVZ 等受限容器；BBR、net.core 缓冲和真实 Swap 由宿主机管理，已安全跳过网络优化。"
-    return 0
-  fi
-  tmp=$(mktemp); cleanup_files+=("$tmp")
-  printf '# Managed by HY2 ISP Manager. Conservative QUIC buffers; no custom kernel.\n' >"$tmp"
-  if try_network_sysctl net.core.rmem_max 16777216 "$tmp"; then applied=1; fi
-  if try_network_sysctl net.core.wmem_max 16777216 "$tmp"; then applied=1; fi
-  if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
-    if try_network_sysctl net.core.default_qdisc fq "$tmp"; then applied=1; fi
-    if try_network_sysctl net.ipv4.tcp_congestion_control bbr "$tmp"; then applied=1; fi
-  else
-    warn "当前内核不支持 BBR，已保留原拥塞控制。"
-  fi
-  if ((applied)); then install -o root -g root -m 644 "$tmp" "$SYSCTL_FILE"; fi
-  mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)
-  if (( mem_kb < 1500000 )) && ! swapon --show=NAME --noheadings | grep -q .; then
-    (( mem_kb < 750000 )) && swap_mb=768 || swap_mb=512
-    if [[ ! -f $SWAP_FILE ]]; then
-      fallocate -l "${swap_mb}M" "$SWAP_FILE" || dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$swap_mb" status=none
-      chmod 600 "$SWAP_FILE"; mkswap "$SWAP_FILE" >/dev/null
-    fi
-    swapon "$SWAP_FILE"
-    grep -qF "$SWAP_FILE none swap sw 0 0" /etc/fstab || printf '%s none swap sw 0 0\n' "$SWAP_FILE" >>/etc/fstab
-  fi
-}
+
 
 get_public_ipv4() { curl -4fsS --max-time 15 https://api.ipify.org; }
 check_dns() {
@@ -389,7 +384,7 @@ auth:
 
 congestion:
   type: bbr
-  bbrProfile: aggressive
+  bbrProfile: standard
 
 quic:
   initStreamReceiveWindow: 26843545
@@ -446,7 +441,7 @@ create_direct() {
   install -o root -g hysteria -m 640 "$tmp" "$config"
   printf 'hysteria2://%s@%s:%s/?sni=%s&insecure=0#HY2-Direct\n' "$auth" "$DOMAIN" "$public_port" "$DOMAIN" >"$uri_file"; chmod 600 "$uri_file"
   write_service "$service" "HY2 Manager Direct Node" "$config"; open_firewall "$listen_port" udp
-  if ! start_checked "$service" "$listen_port"; then systemctl disable --now "$service" >/dev/null 2>&1 || true; rm -f "$config" "/etc/systemd/system/$service" "$uri_file"; die "直连节点启动失败，已回滚。"; fi
+  if ! start_checked "$service" "$listen_port"; then systemctl disable --now "$service" >/dev/null 2>&1 || true; rm -f "$config" "/etc/systemd/system/$service" "$uri_file"; close_firewall "$listen_port" udp; die "直连节点启动失败，已回滚。"; fi
   save_node direct direct HY2-Direct "$listen_port" "$public_port" "$service" "$config" "$uri_file" "$mode"
   if [[ $mode == nat ]]; then warn "请确认服务商控制台已有：公网 UDP $public_port → 内部 UDP $listen_port"; fi
   ok "直连节点已创建。"
@@ -546,7 +541,7 @@ create_isp() {
   install -o root -g hysteria -m 640 "$tmp" "$config"
   printf 'hysteria2://%s@%s:%s/?sni=%s&insecure=0#%s\n' "$auth" "$DOMAIN" "$public_port" "$DOMAIN" "$name" >"$uri_file"; chmod 600 "$uri_file"
   write_service "$service" "HY2 Manager ISP Full Node $index" "$config"; open_firewall "$listen_port" udp
-  if ! start_checked "$service" "$listen_port"; then systemctl disable --now "$service" >/dev/null 2>&1 || true; rm -f "$config" "/etc/systemd/system/$service" "$uri_file"; die "ISP 节点启动失败，已回滚。"; fi
+  if ! start_checked "$service" "$listen_port"; then systemctl disable --now "$service" >/dev/null 2>&1 || true; rm -f "$config" "/etc/systemd/system/$service" "$uri_file"; close_firewall "$listen_port" udp; die "ISP 节点启动失败，已回滚。"; fi
   save_node "$id" isp "$name" "$listen_port" "$public_port" "$service" "$config" "$uri_file" "$mode"
   printf 'SOCKS_EXIT_IP=%q\nSOCKS_UDP=%q\n' "$SOCKS_EXIT_IP" "$SOCKS_UDP" >>"$NODE_DIR/$id.env"
   if [[ $mode == nat ]]; then warn "请确认服务商控制台已有：公网 UDP $public_port → 内部 UDP $listen_port"; fi
@@ -578,7 +573,16 @@ replace_isp() {
   outbound="isp_all_${id#isp}"; tmp=$(mktemp); backup=$(mktemp); cleanup_files+=("$tmp" "$backup")
   old_ports=$(configured_ports "$old_config")
   [[ ,$old_ports, == *",$old_listen,"* ]] || die "原监听配置与登记的端口不匹配，拒绝覆盖。"
-  render_isp_config "$old_ports" "$auth" "$outbound" >"$tmp"; cp -a "$old_config" "$backup"
+  local saved_profile
+  saved_profile=$(awk '$1=="bbrProfile:" {print $2; exit}' "$old_config")
+  [[ $saved_profile =~ ^(standard|conservative|aggressive)$ ]] || die "不支持自定义拥塞控制配置，拒绝覆盖。"
+  if grep -q '^trafficStats:' "$old_config" && ! grep -qx '# hy2m stats begin' "$old_config"; then
+    die "检测到自定义统计配置，拒绝覆盖。"
+  fi
+  make_backup
+  render_isp_config "$old_ports" "$auth" "$outbound" | awk -v mode="$saved_profile" '/^  bbrProfile:/ {$0="  bbrProfile: " mode} {print}' >"$tmp"
+  awk '/^# hy2m stats begin$/,/^# hy2m stats end$/' "$old_config" >>"$tmp"
+  cp -a "$old_config" "$backup"
   install -o root -g hysteria -m 640 "$tmp" "$old_config"
   if ! start_checked "$old_service" "$old_listen"; then
     warn "新 ISP 配置启动失败，恢复旧配置。"; install -o root -g hysteria -m 640 "$backup" "$old_config"; systemctl restart "$old_service" || true; die "更换失败，旧配置已恢复。"
@@ -665,6 +669,7 @@ remove_node() {
   load_manager; local id f
   while true; do
     id=$(ask "删除节点" "节点 ID（例如 direct、isp1）" "") || return $?
+    [[ $id =~ ^(direct|isp[1-9][0-9]*)$ ]] || { warn "节点 ID 无效。"; continue; }
     f="$NODE_DIR/$id.env"; [[ -r $f ]] && break
     warn "节点不存在，请重新输入。"
   done
@@ -677,11 +682,18 @@ remove_node() {
   # shellcheck disable=SC1090
   source "$f"
   confirm "确定删除 $id？不会删除 SSH。" || return
-  systemctl disable --now "$SERVICE" >/dev/null 2>&1 || true; rm -f "/etc/systemd/system/$SERVICE" "$CONFIG" "$URI_FILE" "$f"; close_firewall "$LISTEN_PORT" udp; systemctl daemon-reload
+  local ports p
+  ports=$(configured_ports "$CONFIG")
+  make_backup
+  systemctl disable --now "$SERVICE"
+  rm -f "/etc/systemd/system/$SERVICE" "$CONFIG" "$URI_FILE" "$f" "$STATE_DIR/recovery/$id.previous"
+  for p in ${ports//,/ }; do close_firewall "$p" udp; done
+  systemctl daemon-reload
   ok "节点 $id 已删除。"
 }
 
 uninstall_all() {
+  [[ ! -e $STATE_DIR/tuning.json ]] || die "请先执行 hy2m tune restore，还原调优后再卸载。"
   [[ -r $MANAGER_STATE ]] || die "未检测到安装状态。"; confirm "完整卸载本管理器创建的节点？SSH 和其他服务不会被修改。" || return
   make_backup; local f
   shopt -s nullglob
@@ -693,6 +705,7 @@ uninstall_all() {
   done
   if [[ -r $FIREWALL_STATE ]]; then while IFS=/ read -r port proto; do close_firewall "$port" "$proto"; done < <(cp "$FIREWALL_STATE" /dev/stdout); fi
   systemctl daemon-reload; rm -rf "$STATE_DIR" "$HYSTERIA_DIR" "$EXPORT_DIR"; rm -f /etc/letsencrypt/renewal-hooks/deploy/hy2-manager-copy.sh
+  if [[ -L /usr/local/bin/hy2m && $(readlink -f /usr/local/bin/hy2m) == "$APP_DIR/hy2-manager" ]]; then rm -f /usr/local/bin/hy2m; fi
   rm -f /usr/local/sbin/hy2-manager /usr/local/bin/hy2-manager; rm -rf "$APP_DIR"
   ok "卸载完成。系统证书账户、网络优化和备份被保留，避免影响其他程序。"
 }
@@ -737,7 +750,8 @@ initial_install() {
     write_env "$INSTALL_SESSION" INSTALL_MODE "$mode" INSTALL_DOMAIN "$domain" INSTALL_PUBLIC_IP "$public_ip" INSTALL_CERT_MODE "$cert_mode" INSTALL_EMAIL "$email"
     ok "已保存非敏感安装进度；失败后可继续，断点文件不保存 Token。"
   fi
-  make_backup; configure_network
+  make_backup
+  log "保留主机原网络参数和 Swap。如需调优，安装完成后运行 hy2m tune。"
   if certificate_valid "$domain"; then
     ok "检测到 30 天以上有效期的现有证书，将安全复用。"
   elif [[ $cert_mode == http ]]; then
@@ -760,7 +774,7 @@ initial_install() {
   rm -f "$INSTALL_SESSION"
   log "创建 HY2 直连节点……"; create_direct
   if confirm "现在添加 ISP SOCKS5 全局节点？"; then create_isp; fi
-  ok "安装完成。运行 hy2-manager 查看菜单。"
+  ok "安装完成。运行 hy2m 查看菜单。"
 }
 
 maintenance() {
@@ -1216,12 +1230,494 @@ def health_report():
     print('此检查不验证客户端密码、证书域名及运营商防火墙。')
 
 
+# Read-only host inventory and opt-in network tuning. Never install kernels or load modules.
+import http.client
+import ipaddress
+import secrets
+import stat
+
+MIB = 1024 * 1024
+SYS_PROFILE = Path('/etc/sysctl.d/99-z-hy2m-profile.conf')
+PROFILE_STATE = Path('/etc/hy2-isp-manager/tuning.json')
+NET_KEYS = ('net.core.rmem_max', 'net.core.wmem_max', 'net.ipv4.tcp_rmem', 'net.ipv4.tcp_wmem',
+            'net.core.default_qdisc', 'net.ipv4.tcp_congestion_control')
+PROFILES = {'smart': 'standard', 'latency': 'conservative', 'bandwidth': 'aggressive'}
+
+
+def probe(*args, timeout=6):
+    try:
+        return command(*args, timeout=timeout).strip()
+    except Problem:
+        return ''
+
+
+def host_memory():
+    data = Path('/proc/meminfo').read_text('ascii')
+    match = re.search(r'^MemTotal:\s+(\d+)', data, re.M)
+    return int(match[1]) // 1024 if match else 0
+
+
+def local_addresses():
+    return [row['local'] for device in json.loads(probe('ip','-j','address','show','scope','global') or '[]')
+            for row in device.get('addr_info', []) if row.get('family') == 'inet']
+
+
+def route_report():
+    routes = json.loads(probe('ip', '-j', 'route', 'show', 'default') or '[]')
+    for iface in sorted({r['dev'] for r in routes if r.get('dev')}):
+        if re.fullmatch(r'[a-zA-Z0-9_.:-]+', iface):
+            links = json.loads(probe('ip','-j','link','show','dev',iface) or '[]')
+            if links:
+                print(f"出口 {iface}：接口 MTU {links[0].get('mtu','未知')}，队列 {links[0].get('qdisc','未知')}（非路径 MTU）")
+
+
+def firewalls():
+    ufw = probe('ufw', 'status')
+    nft = probe('nft','list','ruleset')
+    ipt = probe('iptables','-S','INPUT')
+    print('UFW:', '活动' if ufw.startswith('Status: active') else ('停用' if ufw else '未检测到'))
+    print('firewalld:', probe('systemctl','is-active','firewalld') or '未检测到活动服务')
+    print('nftables:', '有入站链' if 'hook input' in nft else ('有规则' if nft else '无可见规则'),
+          ' | iptables:', '有 IPv4 INPUT 规则或默认拒绝' if '-A INPUT' in ipt or '-P INPUT DROP' in ipt else '未发现显式 IPv4 INPUT 限制')
+    print('不同工具可能共用后端。云安全组和公网可达性须另行验证。')
+
+
+def environment(public=False):
+    virt = probe('systemd-detect-virt') or '未识别/物理机'
+    if virt == 'lxc':
+        virt = 'LXC/LXD'
+    print(f"{platform.freedesktop_os_release().get('PRETTY_NAME','Linux')} | {platform.machine()} | {platform.release()}")
+    print(f'虚拟化 {virt} | {os.cpu_count()} 逻辑 CPU | 内存 {host_memory()} MiB')
+    route_report()
+    addresses = local_addresses()
+    print('本机 IPv4:', ', '.join(addresses) or '无')
+    if public:
+        value = probe('curl','-q','-4fsS','--proto','=https','--max-time','5','--noproxy','*','https://api.ipify.org')
+        try:
+            addr = ipaddress.IPv4Address(value)
+            need(addr.is_global, '没有获得有效的公网 IPv4')
+            print('外部看到的 IPv4:', addr, '与本机一致' if value in addresses else '疑似 NAT 或多出口，请核实映射')
+        except ValueError:
+            print('无法确定公网 IPv4，不推断 NAT。')
+    else:
+        print('未查询外部地址；需要核对公网/NAT 时运行 hy2m env public（请求 api.ipify.org）。')
+    firewalls()
+
+
+def security_report():
+    environment()
+    print('系统重启提醒:', '有待生效更新，请安排维护' if Path('/var/run/reboot-required').exists() else '未发现重启标记')
+    updates = probe('apt-get','-s','-o','Debug::NoLocking=1','-o','Dir::Cache::pkgcache=',
+                    '-o','Dir::Cache::srcpkgcache=','upgrade',timeout=15)
+    print('依据本机软件索引可升级包数:', sum(x.startswith('Inst ') for x in updates.splitlines()) if updates else '未知')
+    ssh = probe('sshd','-T')
+    if ssh:
+        for opt in ('permitrootlogin','passwordauthentication','pubkeyauthentication'):
+            value = re.search('^'+opt+r' (\S+)', ssh, re.M)
+            if value:
+                print('SSH 默认设置', opt, value[1])
+        if 'permitrootlogin yes' in ssh and 'passwordauthentication yes' in ssh:
+            print('注意：默认允许 root 密码登录。先单独验证密钥和救援入口；本工具不修改 SSH。')
+    else:
+        print('无法核实 SSH 配置。')
+    cert = CONFIG/'tls/fullchain.pem'
+    if cert.exists():
+        print('证书到期（UTC）:',probe('openssl','x509','-in',str(cert),'-noout','-enddate') or '无法读取')
+        if not probe('openssl','x509','-in',str(cert),'-noout','-checkend','2592000'):
+            print('注意：证书将在 30 天内过期或无法验证，请检查续期任务。')
+    if NODES.is_dir() and any(NODES.glob('*.env')):
+        health_report()
+    else:
+        print('尚无托管节点，跳过服务检查。')
+
+
+def net_test(speed=False):
+    route_report()
+    print('测试 VPS 出口，不是电脑到节点的延迟。')
+    for host in ('www.gstatic.com', 'cp.cloudflare.com'):
+        args = ['curl','-q','-fsS','--max-time','6','--noproxy','*','--proto','=https',
+                '-w','%{http_code} %{time_total}\\n']
+        for _ in range(2):
+            args += ['-o',os.devnull,f'https://{host}/generate_204']
+        times = probe(*args,timeout=14).splitlines()
+        print(host, ' / '.join(f'{round(float(t.split()[1])*1000)} ms' for t in times
+                              if re.fullmatch(r'204 [0-9]+(?:\.[0-9]+)?',t)) or '失败或非 204 响应')
+    if speed:
+        rate = probe('curl','-q','-fsS','--max-time','15','--max-filesize','2100000','--noproxy','*',
+                     '--proto','=https','-o',os.devnull,'-w','%{size_download} %{speed_download}',
+                     'https://speed.cloudflare.com/__down?bytes=2000000',timeout=17)
+        print('Cloudflare 2 MB 下载样本:', f'{float(rate.split()[1])*8/1e6:.2f} Mbps' if
+              re.fullmatch(r'2000000 [0-9]+(?:\.[0-9]+)?',rate) else '无法测量')
+
+
+def network_plan(profile, old, memory, available):
+    need(profile in PROFILES and memory > 0, '无法识别调优模式或内存容量')
+    # These are ceilings, not per-connection reservations. Never lower an existing ceiling.
+    ceiling = {'smart': 16 if memory < 2048 else 32, 'latency': 16,
+               'bandwidth': 64 if memory >= 4096 else 32 if memory >= 1536 else 16}[profile]*MIB
+    changes = {}
+    for key in NET_KEYS[:2]:
+        value = old.get(key,'')
+        if value.isdigit() and int(value) < ceiling:
+            changes[key] = str(ceiling)
+    if profile == 'bandwidth' and memory >= 1536:
+        for key in NET_KEYS[2:4]:
+            fields = old.get(key,'').split()
+            if len(fields)==3 and all(s.isdigit() for s in fields) and int(fields[2]) < ceiling:
+                changes[key] = ' '.join(fields[:2]+[str(ceiling)])
+    qdisc, cc = NET_KEYS[-2:]
+    if 'bbr' in available.split() and old.get(cc) in ('cubic','reno','bbr'):
+        if old.get(qdisc) in ('pfifo_fast','fq_codel'):
+            changes[qdisc] = 'fq'
+        if old[cc] != 'bbr':
+            changes[cc] = 'bbr'
+    return changes
+
+
+def read_net(key):
+    return ' '.join(probe('sysctl','-n',key).split())
+
+
+def set_net(key, value):
+    need(key in NET_KEYS and re.fullmatch(r'[a-zA-Z0-9_ ]+',value), '拒绝不在清单中的参数')
+    command('sysctl','-q','-w',key+'='+value)
+    need(read_net(key)==value, '参数写入未生效：'+key)
+
+
+def profile_text(new):
+    return ('# HY2M v0.4 managed profile\n'+''.join(f'{key} = {value}\n' for key,value in new.items())).encode()
+
+
+def is_container():
+    if Path('/.dockerenv').exists() or Path('/run/.containerenv').exists():
+        return True
+    result = subprocess.run(['systemd-detect-virt','--container'], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+    # "none" with exit code 1 is the documented non-container result. Fail closed on ambiguity.
+    return not (result.returncode == 1 and result.stdout.strip() == b'none')
+
+
+def tune(mode, yes=False, preview=False):
+    need(mode in (*PROFILES, 'restore'), '模式：smart / latency / bandwidth / restore')
+    restore = mode == 'restore'
+    trusted(PROFILE_STATE.parent,True)
+    trusted(SYS_PROFILE.parent,True)
+    need(not SYS_PROFILE.is_symlink() and not PROFILE_STATE.is_symlink(), '拒绝符号链接')
+    if restore:
+        need(PROFILE_STATE.is_file(), '没有调优前的快照')
+        trusted(PROFILE_STATE,private=True)
+        record = json.loads(PROFILE_STATE.read_text('utf-8'))
+        original, changed = record['before'], record['after']
+        need(original.keys()==changed.keys() and set(changed).issubset(NET_KEYS), '快照异常')
+        if SYS_PROFILE.exists():
+            need(SYS_PROFILE.read_bytes()==profile_text(changed), '配置已被手动修改，拒绝覆盖')
+        before = {k:read_net(k) for k in changed}
+        need(all(before[k] in (changed[k],original[k]) for k in before), '运行参数已有其他修改，拒绝盲目还原')
+        new = original
+    else:
+        need(not PROFILE_STATE.exists() and not SYS_PROFILE.exists(), '已有调优配置，请先 hy2m tune restore，避免覆盖原值')
+        need(shutil.which('systemd-detect-virt'), '无法确认是否为受限容器，已停止')
+        need(not is_container(),
+             '容器内不修改宿主机参数，请从宿主机确认限制')
+        old = {k:read_net(k) for k in NET_KEYS}
+        new = network_plan(mode,old,host_memory(),read_net('net.ipv4.tcp_available_congestion_control'))
+        before = {k:old[k] for k in new}
+        print('推荐的 HY2 QUIC BBR 预设：'+PROFILES[mode]+'（单独执行 hy2m quic direct '+mode+'，此处不重启服务）')
+        if not new:
+            print('没有需要提升的受支持参数。')
+            return
+    for k,v in new.items():
+        print(f'{k}: {before[k]} → {v}')
+    if preview:
+        print('仅预览。TCP BBR 不等于 QUIC BBR；默认队列对现有接口不一定即时生效。')
+        return
+    approve('将修改整台 VPS 的网络参数；不改 MTU、Swap、内核或 SSH，不重启服务。', yes)
+    need(all(read_net(k)==v for k,v in before.items()), '参数已变化，请重新检查')
+    if not restore:
+        write_atomic(PROFILE_STATE,json.dumps({'before':before,'after':new}).encode())
+    attempted = []
+    try:
+        for k,v in new.items():
+            if before[k] != v:
+                attempted.append(k)
+                set_net(k,v)
+        if restore:
+            SYS_PROFILE.unlink(missing_ok=True)
+            PROFILE_STATE.unlink()
+        else:
+            write_atomic(SYS_PROFILE,profile_text(new),0o644)
+    except BaseException as err:
+        errors = []
+        if restore and not SYS_PROFILE.exists() and PROFILE_STATE.exists():
+            write_atomic(SYS_PROFILE,profile_text(changed),0o644)
+        for k in reversed(attempted):
+            try:
+                if read_net(k) != before[k]:
+                    set_net(k,before[k])
+            except (Problem,OSError):
+                errors.append(k)
+        if not restore and not errors:
+            if SYS_PROFILE.exists() and SYS_PROFILE.read_bytes()==profile_text(new):
+                SYS_PROFILE.unlink()
+            PROFILE_STATE.unlink(missing_ok=True)
+        need(not errors, '恢复未完成，已保留快照，请检查：'+','.join(errors))
+        raise Problem('操作失败，已恢复本次修改前的运行参数。') from err
+    print('已还原调优前的参数。' if restore else '调优完成。恢复命令：hy2m tune restore')
+
+
+# Standard HY2M nodes only. No sourcing of state, no passwords in argv or logs.
+import base64
+import socket
+
+STAT_BLOCK = (rb'(?m)^# hy2m stats begin\ntrafficStats:\n  listen: 127\.0\.0\.1:(\d+)\n'
+              rb'  secret: "([0-9a-f]{64})"\n# hy2m stats end\n')
+LISTEN_LINE = rb'(?m)^listen: :(\d+(?:,\d+)*)[ \t]*$'
+
+
+def node_paths(node):
+    need(re.fullmatch(r'direct|isp[1-9][0-9]*', node), '无效节点 ID')
+    paths = CONFIG/(node+'.yaml'), NODES/(node+'.env'), EXPORT/('hy2-'+node+'.txt')
+    for i,path in enumerate(paths):
+        trusted(path.parent, True)
+        trusted(path, private=i!=0)
+        need(path.stat().st_nlink==1, '拒绝硬链接节点文件')
+    return paths
+
+
+def read_ports(data):
+    hits = re.findall(LISTEN_LINE,data)
+    need(len(hits)==1,'不支持自定义监听格式，请手动核对')
+    ports = tuple(int(p) for p in hits[0].split(b','))
+    need(len(ports)==len(set(ports)) and all(1<=p<=65535 for p in ports),'无效的监听端口')
+    return ports
+
+
+def local_stats(config):
+    block = re.search(STAT_BLOCK,config)
+    if not block:
+        need(not re.search(rb'(?m)^trafficStats:',config), '已有自定义统计 API，拒绝接管')
+        return None
+    need(len(re.findall(rb'(?m)^trafficStats:',config))==1, '统计 API 设置重复')
+    port = int(block[1])
+    need(1024 <= port <= 65535, '统计端口无效')
+    return port,block[2].decode('ascii')
+
+
+def api_owned(unit, port):
+    pid = command('systemctl','show',unit,'-p','MainPID','--value').strip()
+    return pid.isdigit() and int(pid)>1 and any(
+        len(line.split())>3 and line.split()[3] == f'127.0.0.1:{port}' and f'pid={pid},' in line
+        for line in command('ss','-Hlntp').splitlines())
+
+
+def totals(online, traffic):
+    need(isinstance(online,dict) and isinstance(traffic,dict), '统计响应格式不符')
+    values = list(online.values()) + [item[k] for item in traffic.values() for k in ('tx','rx')]
+    need(all(type(x) is int and x>=0 for x in values), '非法计数器')
+    return sum(online.values()),sum(v['tx'] for v in traffic.values()),sum(v['rx'] for v in traffic.values())
+
+
+def statistics(node):
+    if node is not None:
+        need(re.fullmatch(r'direct|isp[1-9][0-9]*',node), '无效节点 ID')
+    ids = [node] if node else [p.stem for p in sorted(NODES.glob('*.env')) if re.fullmatch(r'direct|isp[1-9][0-9]*',p.stem)]
+    need(ids, '尚未安装节点')
+    print('统计范围：本次服务启动以来；在线为连接实例，不是去重物理设备。')
+    for name in ids:
+        cfg = CONFIG/(name+'.yaml')
+        trusted(cfg.parent, True)
+        trusted(cfg)
+        local = local_stats(cfg.read_bytes())
+        if not local:
+            print(f'{name}: 未启用，运行 hy2m stats {name} on')
+            continue
+        port,token = local
+        unit = 'hy2m-'+name+'.service'
+        def request(path):
+            need(api_owned(unit,port), '未检测到对应进程的本机统计接口')
+            conn = http.client.HTTPConnection('127.0.0.1',port,timeout=3)
+            try:
+                conn.request('GET',path,headers={'Authorization':token})
+                reply=conn.getresponse()
+                need(reply.status==200, '本机统计请求未通过')
+                return json.loads(reply.read(1024*1024))
+            finally:
+                conn.close()
+        try:
+            count,tx,rx=totals(request('/online'),request('/traffic'))
+            print(f'{name}: 在线 {count} | TX {tx/MIB:.2f} MiB | RX {rx/MIB:.2f} MiB')
+        except (OSError,ValueError,Problem,http.client.HTTPException):
+            print(name+': 本机统计暂不可用，请检查节点运行状态。')
+
+
+def node_settings(node, action, param, before):
+    config, state, uri = before
+    fields = dict(line.split(b'=',1) for line in state.splitlines() if b'=' in line)
+    need(fields.get(b'ID') == node.encode() and fields.get(b'SERVICE')==('hy2m-'+node+'.service').encode(), '状态与服务不匹配')
+    need(fields.get(b'URI_FILE') == os.fsencode(EXPORT/('hy2-'+node+'.txt')) and
+         fields.get(b'CONFIG') == os.fsencode(CONFIG/(node+'.yaml')), '拒绝修改自定义文件布局')
+    ports = read_ports(config)
+    if action == 'stats':
+        need(param in ('on','off'), '用法：hy2m stats direct on|off')
+        old = local_stats(config)
+        if param=='on' and not old:
+            with socket.socket() as s:
+                s.bind(('127.0.0.1',0))
+                port = s.getsockname()[1]
+            config = config.rstrip(b'\n')+b'\n'+(
+                f'# hy2m stats begin\ntrafficStats:\n  listen: 127.0.0.1:{port}\n'
+                f'  secret: "{secrets.token_hex(32)}"\n# hy2m stats end\n').encode()
+        elif param=='off' and old:
+            config=re.sub(STAT_BLOCK,b'',config)
+    elif action == 'quic':
+        need(param in PROFILES, '用法：hy2m quic direct smart|latency|bandwidth')
+        need(b'congestion:\n  type: bbr\n' in config,'节点未配置 QUIC BBR')
+        config, n = re.subn(rb'(?m)^  bbrProfile: (?:standard|conservative|aggressive)$',
+                            b'  bbrProfile: '+PROFILES[param].encode(),config)
+        need(n==1,'无法确认现有 QUIC BBR 预设')
+    else:
+        match=re.fullmatch(rb'(hysteria2://)([^@\s]+)(@[^:/\s]+:)(\d{1,5})(/[^\s]*\n?)',uri)
+        need(match and match[4]==fields.get(b'PUBLIC_PORT'), '链接和公网端口记录不一致')
+        if action=='passwd':
+            need(not param,'不接受明文密码参数；本工具只生成随机密码')
+            auth = re.search(rb'(?m)^auth:\n  type: password\n  password: "([0-9a-f]{48})"$',config)
+            need(auth and secrets.compare_digest(auth[1],match[2]), '只允许轮换本管理器生成的认证信息')
+            token=secrets.token_hex(24).encode()
+            config=config[:auth.start(1)]+token+config[auth.end(1):]
+            uri=match[1]+token+match[3]+match[4]+match[5]
+        elif action=='port':
+            need(fields.get(b'NETWORK_MODE')==b'normal','NAT 节点需先核对服务商映射，拒绝自动改端口')
+            need(re.fullmatch('[1-9][0-9]{0,4}',param or '') and int(param)<=65535,'非法 UDP 端口')
+            port=int(param)
+            for other in NODES.glob('*.env'):
+                if other.stem != node:
+                    trusted(other, private=True)
+                    need(b'PUBLIC_PORT='+param.encode() not in other.read_bytes().splitlines(), '其他节点已登记此端口')
+            for other in CONFIG.glob('*.yaml'):
+                if other.stem!=node:
+                    trusted(other)
+                    need(port not in listeners(other), '其他节点已使用此端口')
+            if port not in ports:
+                need(len(ports)<8, '监听端口过多，请先整理原配置')
+                need(not command('ss','-Hlun','sport = :'+param).strip(),'UDP 端口已被占用')
+                need(shutil.which('nft'),'双端口需要 nftables 支持')
+                ports=tuple(sorted(ports+(port,)))
+                config=re.sub(LISTEN_LINE, b'listen: :'+b','.join(str(p).encode() for p in ports),config)
+            for key,number in ((b'LISTEN_PORT',min(ports)),(b'PUBLIC_PORT',port)):
+                state,n = re.subn(rb'(?m)^'+key+rb'=\d+$',key+b'='+str(number).encode(),state)
+                need(n==1, '原端口记录缺失或不唯一')
+            uri=match[1]+match[2]+match[3]+param.encode()+match[5]
+        else:
+            raise Problem('未知的节点操作')
+    return config,state,uri
+
+
+def write_node_file(path, data):
+    # Replace on the same filesystem; never expose a new secret with umask defaults.
+    previous = path.stat()
+    with tempfile.TemporaryDirectory(dir=path.parent,prefix='.hy2m-') as d:
+        stage=Path(d)/'new'
+        stage.write_bytes(data)
+        if os.name=='posix':
+            if (stage.stat().st_uid,stage.stat().st_gid)!=(previous.st_uid,previous.st_gid):
+                os.chown(stage,previous.st_uid,previous.st_gid)
+            stage.chmod(stat.S_IMODE(previous.st_mode))
+        file_sync(stage)
+        os.replace(stage,path)
+
+
+def fingerprint(files):
+    return [hashlib.sha256(data).hexdigest() for data in files]
+
+
+def node_change(action,node,param,yes):
+    paths=node_paths(node)
+    unit='hy2m-'+node+'.service'
+    before=tuple(p.read_bytes() for p in paths)
+    folder=NODES.parent/'recovery'
+    trusted(folder.parent,True,True)
+    if folder.exists():
+        trusted(folder,True,True)
+    backup=folder/(node+'.previous')
+    pending=folder/(node+'.pending')
+    recovery=pending.exists()
+    need(not recovery or action=='restore', f'上次操作中断，请执行 hy2m restore {node}')
+    if action=='restore':
+        marker=pending if recovery else backup
+        trusted(marker,private=True)
+        record=json.loads(marker.read_text('ascii'))
+        after=tuple(base64.b64decode(item,validate=True) for item in record['before'])
+        need(len(after)==3 and record['node']==node and fingerprint(after)==record['hashes'], '节点备份无效')
+        need(all(h==record['expected'][i] or (recovery and h==record['hashes'][i])
+                 for i,h in enumerate(fingerprint(before))), '配置已另行修改，拒绝覆盖')
+    else:
+        after=node_settings(node,action,param,before)
+    if before==after and not recovery:
+        print('已是目标状态，无需改动。')
+        return
+    need(recovery or healthy({unit:read_ports(before[0])}), '原服务未正常运行，拒绝修改')
+    active={unit:read_ports(after[0])}
+    reload_node=before[0]!=after[0] or recovery
+    detail='将短暂重启该节点。' if reload_node else '无需重启。'
+    if action=='quic':
+        detail+='只更改 HY2 本地 BBR 预设；协商使用 Brutal 时不生效。'
+    if action=='port':
+        detail+='保留原端口，不修改防火墙。新端口需要从外网复测。'
+    if action=='passwd':
+        detail+='旧密码将失效，所有使用此节点的客户端需重新导入。'
+    approve(f'{node}: {action} {param or ""}。{detail}', yes)
+    need(before==tuple(p.read_bytes() for p in paths), '配置已变化，已取消')
+    if not recovery:
+        folder.mkdir(mode=0o700,exist_ok=True)
+        trusted(folder,True,True)
+        snapshot={'node':node,'before':[base64.b64encode(b).decode() for b in before],
+                  'hashes':fingerprint(before),'expected':fingerprint(after)}
+        write_atomic(pending,json.dumps(snapshot).encode())
+    try:
+        for path,old,data in zip(paths,before,after):
+            if old!=data:
+                write_node_file(path,data)
+        need(tuple(p.read_bytes() for p in paths)==after, '写入后校验失败')
+        if reload_node:
+            if recovery:
+                reset_limits(active)
+            restart(active)
+        if action=='stats' and param=='on':
+            need(api_owned(unit,local_stats(after[0])[0]), '统计接口未能绑定本机')
+        if recovery:
+            pending.unlink()
+        else:
+            os.replace(pending,backup)
+    except BaseException as err:
+        if recovery:
+            raise Problem('恢复未完成，保留中断快照。') from err
+        try:
+            for path,data in zip(paths,before):
+                if path.read_bytes()!=data:
+                    write_node_file(path,data)
+            if reload_node:
+                reset_limits(active)
+                restart({unit:read_ports(before[0])})
+            pending.unlink()
+        except BaseException:
+            raise Problem(f'自动恢复未完成，请检查后执行 hy2m restore {node}') from None
+        raise Problem('本次操作失败，已恢复原节点。') from err
+    print('节点操作已完成。'+('请运行 hy2m show 重新导入并实测。' if before[2]!=after[2] else ''))
+
+
+class SafeParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Problem('参数无效，请使用 hy2m help。不要在命令行传入密码。')
+
+
 def main():
     import fcntl
-    parser = argparse.ArgumentParser(prog='hy2-manager')
-    parser.add_argument('action', choices=['check-update','upgrade','rollback','sync-port','health','install-self'])
+    parser = SafeParser(prog='hy2m',allow_abbrev=False)
+    parser.add_argument('action', choices=['check-update','upgrade','rollback','sync-port','health','install-self',
+                                           'env','test','check','tune','port','passwd','restore','quic','stats','firewall'])
     parser.add_argument('target', nargs='?')
-    parser.add_argument('port', type=int, nargs='?')
+    parser.add_argument('port', nargs='?')
+    parser.add_argument('--preview',action='store_true')
     parser.add_argument('--yes', action='store_true')
     a = parser.parse_args()
     need(os.geteuid() == 0, '请使用 root')
@@ -1234,11 +1730,37 @@ def main():
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise Problem('已有维护操作正在进行') from None
+    need(not a.preview or a.action=='tune', '--preview 只适用于网络调优')
     if a.action == 'sync-port':
-        need(a.target and a.port, '用法：sync-port direct 8443')
-        sync_port(a.target, a.port, a.yes)
+        need(a.target and re.fullmatch('[0-9]{1,5}',a.port or ''), '用法：sync-port direct 8443')
+        sync_port(a.target, int(a.port), a.yes)
+        return
+    if a.action=='stats' and a.port is None:
+        statistics(a.target)
+        return
+    if a.action in ('port','passwd','restore','stats','quic'):
+        need(a.target and (a.action not in ('passwd','restore') or a.port is None), '请提供节点 ID，不要在命令行输入密码')
+        node_change(a.action, a.target, a.port, a.yes)
         return
     need(a.port is None, '参数错误')
+    if a.action=='env':
+        need(a.target in (None,'public'), '用法：hy2m env [public]')
+        environment(a.target=='public')
+        return
+    if a.action=='test':
+        need(a.target in (None,'speed'), '用法：hy2m test [speed]')
+        net_test(a.target=='speed')
+        return
+    if a.action in ('check','firewall'):
+        need(not a.target, '无需额外参数')
+        if a.action=='check':
+            security_report()
+        else:
+            firewalls()
+        return
+    if a.action=='tune':
+        tune(a.target or 'smart', a.yes, a.preview or a.target is None)
+        return
     if a.action == 'health':
         need(not a.target, 'health 无需额外参数')
         health_report()
@@ -1280,7 +1802,7 @@ install_self() {
   require_root
   local link
   [[ $APP_DIR == /opt/hy2-isp-manager ]] || die "仅支持标准安装路径。"
-  for link in /usr/local/sbin/hy2-manager /usr/local/bin/hy2-manager; do
+  for link in /usr/local/sbin/hy2-manager /usr/local/bin/hy2-manager /usr/local/bin/hy2m; do
     if [[ -e $link || -L $link ]]; then
       [[ -L $link && $(readlink -f "$link") == "$APP_DIR/hy2-manager" ]] || die "$link 不是本项目的链接，拒绝覆盖。"
     fi
@@ -1289,7 +1811,8 @@ install_self() {
   maintenance install-self "$0"
   [[ -L /usr/local/sbin/hy2-manager ]] || ln -s "$APP_DIR/hy2-manager" /usr/local/sbin/hy2-manager
   [[ -L /usr/local/bin/hy2-manager ]] || ln -s /usr/local/sbin/hy2-manager /usr/local/bin/hy2-manager
-  ok "管理器已安装：运行 sudo hy2-manager"
+  [[ -L /usr/local/bin/hy2m ]] || ln -s /usr/local/sbin/hy2-manager /usr/local/bin/hy2m
+  ok "管理器已安装：运行 sudo hy2m（兼容 hy2-manager）"
 }
 
 sync_port_menu() {
@@ -1317,12 +1840,102 @@ update_menu() {
   esac
 }
 
+tune_menu() {
+  local c
+  c=$(choose '网络调优' '只修改已支持的参数；QUIC 预设通过节点菜单单独选择' \
+    1 '预览推荐值（只读）' 2 '智能模式' 3 '低延迟模式' 4 '大带宽模式' 5 '恢复调优前参数' 0 '返回') || return
+  case $c in
+    1) maintenance tune smart --preview ;;
+    2) maintenance tune smart ;;
+    3) maintenance tune latency ;;
+    4) maintenance tune bandwidth ;;
+    5) maintenance tune restore ;;
+    0) return ;;
+    *) warn '无效选择。' ;;
+  esac
+}
+
+firewall_port() {
+  local action=${1:-} p=${2:-} cfg ports owned=no
+  valid_port "$p" && [[ $p != 0* ]] || die '请输入有效 UDP 端口。'
+  ufw_active || die '仅支持已经启用的 UFW，不自动启用或切换防火墙。'
+  for cfg in "$HYSTERIA_DIR"/direct.yaml "$HYSTERIA_DIR"/isp*.yaml; do
+    ports=$(configured_ports "$cfg")
+    if [[ ,$ports, == *",$p,"* ]]; then owned=yes; break; fi
+  done
+  case $action in
+    allow)
+      [[ $owned == yes ]] || die '只允许放行本管理器已配置的 HY2 UDP 端口。'
+      confirm "确认允许入站 UDP $p？不涉及 TCP 或 SSH。" || return 0
+      open_firewall "$p" udp ;;
+    remove)
+      [[ -f $FIREWALL_STATE ]] && grep -Fxq "$p/udp" "$FIREWALL_STATE" || die '没有本管理器添加的规则。'
+      confirm "确认删除本工具登记的 UDP $p 规则？客户端可能断开。" || return 0
+      close_firewall "$p" udp ;;
+    *) die '用法：hy2m firewall allow|remove UDP端口' ;;
+  esac
+  ufw status
+}
+
+node_menu() {
+  local c node port mode
+  c=$(choose '节点运维' '修改前确认；新端口需在外部测试，密码轮换后需要重新导入' \
+    1 '新增并切换公网端口（保留原端口）' 2 '生成新密码' 3 '恢复上一次节点操作' \
+    4 '开启本机统计' 5 '关闭本机统计' 6 '查看在线和流量' 7 '单独调整 QUIC BBR 预设' \
+    8 'UFW 放行已配置的 UDP 端口' 9 '移除本工具登记的 UFW 规则' 0 '返回') || return
+  case $c in
+    0) return ;;
+    6) maintenance stats; return ;;
+    8|9)
+      port=$(ask_valid_port '防火墙' 'UDP 端口' '') || return $?
+      if [[ $c == 8 ]]; then firewall_port allow "$port"; else firewall_port remove "$port"; fi
+      return ;;
+    1|2|3|4|5|7) node=$(ask '节点运维' '节点 ID（direct 或 isp1 等）' 'direct') || return $? ;;
+    *) warn '无效选择。'; return 1 ;;
+  esac
+  case $c in
+    1) port=$(ask_valid_port '节点端口' '新公网 UDP 端口' '') || return $?; maintenance port "$node" "$port" ;;
+    2) maintenance passwd "$node" ;;
+    3) maintenance restore "$node" ;;
+    4) maintenance stats "$node" on ;;
+    5) maintenance stats "$node" off ;;
+    7) mode=$(choose 'QUIC BBR' '仅对本节点的 BBR 生效' smart '标准' latency '保守' bandwidth '激进') || return $?; maintenance quic "$node" "$mode" ;;
+  esac
+}
+
+reminders() {
+  if [[ -f /var/run/reboot-required ]]; then warn '系统请求重启，请自行安排维护。'; fi
+  if [[ -r $TLS_DIR/fullchain.pem ]] && ! openssl x509 -in "$TLS_DIR/fullchain.pem" -noout -checkend 2592000 >/dev/null 2>&1; then
+    warn '证书不足 30 天或读取失败，请运行 hy2m check 检查续期。'
+  fi
+}
+
 main_menu() {
   local c
+  reminders
   while true; do
-    c=$(choose "$APP_NAME $APP_VERSION" "请选择操作" 1 "全新安装" 2 "创建/补建 HY2 直连节点" 3 "添加 ISP SOCKS5 全局节点" 4 "更换现有 ISP SOCKS5" 5 "查看节点与二维码" 6 "查看状态" 7 "一键诊断" 8 "删除指定节点" 9 "备份当前配置" 10 "卸载" 11 "一键升级 / 回滚 / 校正端口" 0 "退出") || return
+    c=$(choose "$APP_NAME $APP_VERSION" '请选择操作（旧菜单编号不变）' \
+      1 '全新安装' 2 '创建/补建 HY2 直连节点' 3 '添加 ISP SOCKS5 全局节点' 4 '更换现有 ISP SOCKS5' \
+      5 '查看节点与二维码' 6 '查看状态' 7 '一键诊断' 8 '删除指定节点' 9 '备份当前配置' 10 '卸载' \
+      11 '一键升级 / 回滚 / 校正端口' 12 '系统环境与安全检查' 13 '网络调优 / 恢复' 14 '节点运维 / 统计 / 防火墙' 15 '测试 VPS 出口延迟' 0 '退出') || return
     case $c in
-      1) run_menu_action initial_install ;; 2) run_menu_action create_direct ;; 3) run_menu_action create_isp ;; 4) run_menu_action replace_isp ;; 5) run_menu_action show_nodes ;; 6) run_menu_action status_all ;; 7) run_menu_action diagnose ;; 8) run_menu_action remove_node ;; 9) run_menu_action make_backup ;; 10) run_menu_action uninstall_all; [[ -e /usr/local/sbin/hy2-manager ]] || return ;; 11) run_menu_action update_menu ;; 0) return ;; *) warn "无效选择。" ;;
+      1) run_menu_action initial_install ;;
+      2) run_menu_action create_direct ;;
+      3) run_menu_action create_isp ;;
+      4) run_menu_action replace_isp ;;
+      5) run_menu_action show_nodes ;;
+      6) run_menu_action status_all ;;
+      7) run_menu_action diagnose ;;
+      8) run_menu_action remove_node ;;
+      9) run_menu_action make_backup ;;
+      10) run_menu_action uninstall_all; [[ -e /usr/local/sbin/hy2-manager ]] || return ;;
+      11) run_menu_action update_menu ;;
+      12) run_menu_action maintenance check ;;
+      13) run_menu_action tune_menu ;;
+      14) run_menu_action node_menu ;;
+      15) run_menu_action maintenance test ;;
+      0) return ;;
+      *) warn '无效选择。' ;;
     esac
     is_tty && { printf '\n按 Enter 返回菜单……'; read -r; }
   done
@@ -1332,6 +1945,18 @@ usage() {
   cat <<EOF
 $APP_NAME $APP_VERSION
 用法：
+  sudo hy2m                              # 主菜单
+  sudo hy2m up|back [core|manager]        # 升级 / 回滚
+  sudo hy2m env [public]                 # 本机环境 / 可选公网地址核对
+  sudo hy2m check                        # 只读安全检查
+  sudo hy2m test [speed]                 # 出口延迟 / 2 MB 下载
+  sudo hy2m tune [smart|latency|bandwidth|restore] [--preview]
+  sudo hy2m port direct 8443             # 增加端口并切换导出，保留原端口
+  sudo hy2m passwd direct                # 随机更换密码
+  sudo hy2m quic direct smart            # 节点 BBR：smart/latency/bandwidth
+  sudo hy2m stats [direct [on|off]]      # 在线连接、收发流量
+  sudo hy2m restore direct               # 恢复上一次节点运维操作
+  sudo hy2m firewall [allow|remove 8443] # 仅管理已启用的 UFW 规则
   sudo bash hy2-manager install-self
   sudo hy2-manager install
   sudo hy2-manager create-direct
@@ -1357,7 +1982,11 @@ main() {
   case $cmd in -h|--help|help) usage; return ;; version|--version) printf '%s\n' "$APP_VERSION"; return ;; esac
   require_root
   case $cmd in
-    health|check-update|upgrade|rollback|sync-port) maintenance "$@" ;;
+    up) shift; maintenance upgrade "$@" ;;
+    back) shift; maintenance rollback "$@" ;;
+    tune) if [[ $# -eq 1 ]] && is_tty; then tune_menu; else maintenance "$@"; fi ;;
+    firewall) if [[ $# -eq 1 ]]; then maintenance firewall; else shift; firewall_port "$@"; fi ;;
+    env|check|test|port|passwd|restore|quic|stats|health|check-update|upgrade|rollback|sync-port) maintenance "$@" ;;
     install-self) install_self ;; install) initial_install ;; create-direct) create_direct ;; add-isp) create_isp ;; replace-isp) replace_isp ;; show) show_nodes ;; status) status_all ;; diagnose) diagnose ;; backup) make_backup ;; remove-node) remove_node ;; uninstall) uninstall_all ;; menu) main_menu ;; *) usage; exit 2 ;;
   esac
 }
