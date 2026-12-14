@@ -15,7 +15,10 @@ jobs:
       - name: Install ShellCheck
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
       - name: Bash syntax
-        run: bash -n hy2-manager hy2-cert-guard install.sh install-cert-guard.sh tests/*.sh
+        run: |
+          for file in hy2-manager hy2-cert-guard install.sh install-cert-guard.sh tests/*.sh; do bash -n "$file" || exit 1; done
+      - name: Test offline updates, rollback and port sync
+        run: python3 -B tests/maintenance.py
       - name: ShellCheck
         run: shellcheck -x hy2-manager hy2-cert-guard install.sh install-cert-guard.sh tests/*.sh
       - name: Contract tests

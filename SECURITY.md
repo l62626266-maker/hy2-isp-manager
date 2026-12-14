@@ -9,7 +9,9 @@
 - 优先下载固定 Git tag 的 `install.sh`，不要直接执行变化中的 `main`。
 - `install.sh` 校验固定版本 `hy2-manager` 的 SHA256。
 - `install-cert-guard.sh` 校验固定证书守护器 Tag 和 `hy2-cert-guard` SHA256。
-- Hysteria 二进制固定版本，并与同一官方 Release 的 `hashes.txt` 核对。
+- 首次安装的核心固定版本，并与同一官方 Release 的 `hashes.txt` 核对；菜单升级检查正式版资产 SHA256。管理器从固定 tag 的安装脚本中只提取版本和摘要，不执行网络返回的脚本。
+- 下载失败、版本不符、校验值缺失均停止。上述校验依赖 GitHub 和上游账号安全，并非独立签名；不建议无人值守定时更新。
+- 管理器、核心备份仅包含旧程序和恢复标记，不要把整个服务器目录上传到 GitHub。健康检查无法代替外部客户端验证。
 - 建议先下载、执行 `bash -n` 并人工检查，再以 root 运行。
 
 ## 权限边界

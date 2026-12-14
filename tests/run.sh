@@ -104,6 +104,12 @@ if (TEST_CONFIRM=yes; remove_node <<<'direct' >/dev/null 2>&1); then fail "block
 rm -f "$NODE_DIR/direct.env"
 if (show_nodes >/dev/null 2>&1); then fail "reject unsupported ISP-only inventory"; else pass "reject unsupported ISP-only inventory"; fi
 
+# Extra ports are redirects, so an empty ss result must not make them available.
+printf 'listen: :443,8443\n' >"$HYSTERIA_DIR/direct.yaml"
+ss() { return 0; }
+if port_free 8443 udp; then fail "reserve redirected UDP port"; else pass "reserve redirected UDP port"; fi
+check "unassigned UDP port available" port_free 8444 udp
+
 # Existing pre-manager Direct nodes remain visible without manager.env.
 rm -f "$MANAGER_STATE" "$NODE_DIR"/*.env
 printf 'listen: :443\n' >"$LEGACY_CONFIG"

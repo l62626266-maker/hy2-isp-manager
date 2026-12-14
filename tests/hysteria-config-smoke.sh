@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-version=v2.12.2
+version=v2.14.0
 asset=hysteria-linux-amd64
 base="https://github.com/apernet/hysteria/releases/download/app/$version"
 curl -fsSL --proto '=https' --tlsv1.2 --retry 3 "$base/hashes.txt" -o "$tmp/hashes.txt"

@@ -4,7 +4,7 @@ set -Eeuo pipefail
 umask 077
 
 readonly APP_NAME="HY2 ISP Manager"
-readonly APP_VERSION="0.2.1"
+readonly APP_VERSION="0.3.0"
 readonly APP_DIR="${HY2M_APP_DIR:-/opt/hy2-isp-manager}"
 readonly STATE_DIR="${HY2M_STATE_DIR:-/etc/hy2-isp-manager}"
 readonly NODE_DIR="$STATE_DIR/nodes"
@@ -12,7 +12,7 @@ readonly EXPORT_DIR="${HY2M_EXPORT_DIR:-/root/hy2-export}"
 readonly HYSTERIA_DIR="${HY2M_HYSTERIA_DIR:-/etc/hysteria-hy2m}"
 readonly TLS_DIR="$HYSTERIA_DIR/tls"
 readonly BACKUP_DIR="${HY2M_BACKUP_DIR:-/root/hy2-manager-backups}"
-readonly HYSTERIA_VERSION="${HY2M_HYSTERIA_VERSION:-v2.12.2}"
+readonly HYSTERIA_VERSION="${HY2M_HYSTERIA_VERSION:-v2.14.0}"
 readonly HYSTERIA_BIN="${HY2M_HYSTERIA_BIN:-$APP_DIR/bin/hysteria}"
 readonly MANAGER_STATE="$STATE_DIR/manager.env"
 readonly CF_CREDENTIALS="$STATE_DIR/cloudflare.ini"
@@ -209,9 +209,18 @@ public_port_free() {
   for f in "$NODE_DIR"/*.env; do grep -Fxq "PUBLIC_PORT=$port" "$f" && return 1; done
   return 0
 }
+# Extra HY2 ports are NAT redirects, not independent sockets shown by ss.
+configured_ports() {
+  [[ -f $1 ]] || return 0
+  awk '/^listen:[[:space:]]*:[0-9,]+[[:space:]]*(#.*)?$/ {sub(/^listen:[[:space:]]*:/,""); sub(/[[:space:]]+.*/,""); print;exit}' "$1"
+}
 port_free() {
-  local port=$1 proto=$2
+  local port=$1 proto=$2 cfg ports
   if [[ $proto == udp ]]; then
+    for cfg in "$HYSTERIA_DIR"/direct.yaml "$HYSTERIA_DIR"/isp*.yaml; do
+      ports=$(configured_ports "$cfg")
+      [[ ,$ports, != *",$port,"* ]] || return 1
+    done
     if ss -lunH | awk '{print $4}' | grep -Eq "(^|:)${port}$"; then return 1; fi
   else
     if ss -ltnH | awk '{print $4}' | grep -Eq "(^|:)${port}$"; then return 1; fi
@@ -510,6 +519,8 @@ create_isp() {
   local index id name listen_default listen_port public_port mode auth config service uri_file tmp outbound
   index=$(next_isp_slot); id="isp$index"; name="HY2-ISP-Full-$index"; [[ $index == 1 ]] && name=HY2-ISP-Full
   mode=$NETWORK_MODE; listen_default=$((7443 + index * 1000))
+  # The first ISP default (8443) can already be a Direct redirect.
+  if ! port_free "$listen_default" udp; then listen_default=$((listen_default + 1)); fi
   while true; do
     listen_port=$(ask_valid_port "ISP 全局节点" "VPS 内部 UDP 监听端口" "$listen_default") || return $?
     if port_free "$listen_port" udp; then break; fi
@@ -546,7 +557,7 @@ create_isp() {
 
 replace_isp() {
   load_manager
-  local id f old_name old_listen old_public old_service old_config old_uri old_mode auth outbound tmp backup
+  local id f old_name old_listen old_public old_service old_config old_uri old_mode auth outbound tmp backup old_ports
   while true; do
     id=$(ask "更换 ISP" "节点 ID（例如 isp1）" "isp1") || return $?
     if [[ $id =~ ^isp[0-9]+$ && -r $NODE_DIR/$id.env ]]; then break; fi
@@ -565,9 +576,11 @@ replace_isp() {
     confirm "SOCKS5 测试失败，是否重新输入？选择否将返回主菜单。" || return 0
   done
   outbound="isp_all_${id#isp}"; tmp=$(mktemp); backup=$(mktemp); cleanup_files+=("$tmp" "$backup")
-  render_isp_config "$old_listen" "$auth" "$outbound" >"$tmp"; cp -a "$old_config" "$backup"
+  old_ports=$(configured_ports "$old_config")
+  [[ ,$old_ports, == *",$old_listen,"* ]] || die "原监听配置与登记的端口不匹配，拒绝覆盖。"
+  render_isp_config "$old_ports" "$auth" "$outbound" >"$tmp"; cp -a "$old_config" "$backup"
   install -o root -g hysteria -m 640 "$tmp" "$old_config"
-  if ! systemctl restart "$old_service" || ! start_checked "$old_service" "$old_listen"; then
+  if ! start_checked "$old_service" "$old_listen"; then
     warn "新 ISP 配置启动失败，恢复旧配置。"; install -o root -g hysteria -m 640 "$backup" "$old_config"; systemctl restart "$old_service" || true; die "更换失败，旧配置已恢复。"
   fi
   save_node "$id" isp "$old_name" "$old_listen" "$old_public" "$old_service" "$old_config" "$old_uri" "$old_mode"
@@ -614,14 +627,18 @@ show_nodes() {
 
 status_all() {
   ensure_inventory_dependencies
-  local f found=0 port domain=""; shopt -s nullglob
+  local f found=0 port domain="" ports; shopt -s nullglob
   if load_manager_optional; then printf '%s %s\n域名: %s\n网络类型: %s\n\n' "$APP_NAME" "$APP_VERSION" "$DOMAIN" "$NETWORK_MODE"
   else domain=$(legacy_domain || true); printf '%s %s\n%s\n\n' "$APP_NAME" "$APP_VERSION" "现有兼容节点视图${domain:+；域名: $domain}"; fi
   for f in "$NODE_DIR"/*.env; do
-    unset NAME SERVICE LISTEN_PORT PUBLIC_PORT
+    unset NAME SERVICE LISTEN_PORT PUBLIC_PORT CONFIG
     # shellcheck disable=SC1090
     source "$f"
     printf '%-28s active=%-8s enabled=%-8s 内部/公网 UDP=%s/%s\n' "$NAME" "$(systemctl is-active "$SERVICE" 2>/dev/null || true)" "$(systemctl is-enabled "$SERVICE" 2>/dev/null || true)" "$LISTEN_PORT" "$PUBLIC_PORT"
+    ports=$(configured_ports "${CONFIG:-}")
+    if [[ $ports == *,* ]]; then
+      printf '  服务端配置 UDP=%s；导出端口=%s。校正导出请使用菜单 11 → 6。\n' "$ports" "$PUBLIC_PORT"
+    fi
     found=$((found + 1))
   done
   if [[ ! -r $NODE_DIR/direct.env ]] && legacy_direct_available; then
@@ -746,17 +763,566 @@ initial_install() {
   ok "安装完成。运行 hy2-manager 查看菜单。"
 }
 
+maintenance() {
+  require_root; require_cmd python3
+  [[ $APP_DIR == /opt/hy2-isp-manager && $HYSTERIA_BIN == /opt/hy2-isp-manager/bin/hysteria &&
+     $HYSTERIA_DIR == /etc/hysteria-hy2m && $STATE_DIR == /etc/hy2-isp-manager &&
+     $EXPORT_DIR == /root/hy2-export ]] || die "维护工具仅支持标准安装路径，已停止。"
+  python3 -I -B -X utf8 - "$@" <<'HY2_UPDATE_PY'
+"""HY2M maintenance engine. Embedded so the installed manager remains one file."""
+import argparse
+import ast
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+REPO = 'l62626266-maker/hy2-isp-manager'
+CORE_REPO = 'HyNetworks/hysteria'
+APP = Path('/opt/hy2-isp-manager')
+TARGET = {'core': APP/'bin/hysteria', 'manager': APP/'hy2-manager'}
+CONFIG = Path('/etc/hysteria-hy2m')
+NODES = Path('/etc/hy2-isp-manager/nodes')
+EXPORT = Path('/root/hy2-export')
+VERSION = r'v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)'
+UNIT = r'hy2m-(direct|isp[1-9][0-9]*)\.service'
+
+
+class Problem(Exception):
+    pass
+
+
+def need(ok, message):
+    if not ok:
+        raise Problem(message)
+
+
+def command(*args, timeout=35):
+    try:
+        return subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=timeout, check=True,
+                              encoding='utf-8', errors='replace').stdout
+    except (OSError, subprocess.SubprocessError):
+        raise Problem(f'{args[0]} 执行失败或超时') from None
+
+
+def digest(p):
+    h = hashlib.sha256()
+    with p.open('rb') as f:
+        for block in iter(lambda: f.read(1048576), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def numbers(v):
+    match = re.fullmatch(VERSION, v)
+    need(match, '不是正式版本号')
+    return tuple(map(int, match.groups()))
+
+
+def version(kind, path):
+    if kind == 'manager':
+        match = re.search(r'^readonly APP_VERSION="([0-9.]+)"$', path.read_text('utf-8'), re.M)
+        v = 'v' + match[1] if match else ''
+    else:
+        match = re.search(r'^Version:\s*(v[0-9.]+)\s*$', command(str(path), 'version'), re.M)
+        v = match[1] if match else ''
+    numbers(v)
+    return v
+
+
+def fetch(url, output=None):
+    args = ['curl', '-q', '-fsSL', '--proto', '=https', '--proto-redir', '=https',
+            '--tlsv1.2', '--connect-timeout', '10', '--max-time', '90', '--retry', '2',
+            '--max-filesize', '104857600' if output else '8388608']
+    if output:
+        args += ['-o', str(output)]
+    return command(*args, url, timeout=290)
+
+
+def stable(releases, prefix):
+    entries = [r for r in releases if isinstance(r, dict) and not r.get('draft') and
+               not r.get('prerelease') and re.fullmatch(prefix + VERSION, r.get('tag_name', ''))]
+    need(entries, '未找到可校验的稳定版')
+    return max(entries, key=lambda r: numbers(r['tag_name'][len(prefix):]))
+
+
+def release(kind):
+    repo = CORE_REPO if kind == 'core' else REPO
+    prefix = 'app/' if kind == 'core' else ''
+    records = json.loads(fetch('https://api.github.com/repos/' + repo + '/releases?per_page=20'))
+    need(isinstance(records, list), 'GitHub 发布信息异常')
+    obj = stable(records, prefix)
+    tag = obj['tag_name']
+    return tag[len(prefix):], obj
+
+
+def source(kind, new, record):
+    numbers(new)
+    if kind == 'core':
+        arch = {'x86_64': 'amd64', 'aarch64': 'arm64', 'arm64': 'arm64'}.get(platform.machine())
+        need(arch, '不支持的 CPU 架构')
+        name = 'hysteria-linux-' + arch
+        assets = [a for a in record['assets'] if a['name'] == name]
+        need(len(assets) == 1, '未找到对应架构的正式二进制文件')
+        sha = assets[0].get('digest') or ''
+        need(re.fullmatch('sha256:[0-9a-f]{64}', sha), '官方发布缺少 SHA256，已停止')
+        return f'https://github.com/{CORE_REPO}/releases/download/app/{new}/{name}', sha[7:]
+    base = f'https://raw.githubusercontent.com/{REPO}/{new}/'
+    manifest = fetch(base + 'install.sh')  # parse as text only; never execute upstream installer
+    match = re.findall(r'^readonly MANAGER_SHA256="([0-9a-f]{64})"$', manifest, re.M)
+    need(len(match) == 1 and f'readonly VERSION="{new}"' in manifest.splitlines(),
+         '管理器清单无校验值或版本不符')
+    return base + 'hy2-manager', match[0]
+
+
+def trusted(p, directory=False, private=False):
+    need(not p.is_symlink() and (p.is_dir() if directory else p.is_file()), f'拒绝无效路径：{p}')
+    meta = p.stat()
+    need(meta.st_uid == 0 and not meta.st_mode & 0o022, f'拒绝非 root 所有或可被改写的路径：{p}')
+    if private:
+        need(not meta.st_mode & 0o077, '请先检查状态文件和导出文件的保密权限')
+
+
+def validate(kind, path, expected):
+    if kind == 'manager':
+        command('bash', '-n', str(path))
+        text = path.read_text('utf-8')
+        if numbers(expected) >= (0, 3, 0):
+            begin = "<<'HY2_UPDATE_PY'\n"
+            need(begin in text and '\nHY2_UPDATE_PY\n' in text, '管理器缺少维护模块')
+            ast.parse(text.split(begin, 1)[1].split('\nHY2_UPDATE_PY\n', 1)[0])
+    need(version(kind, path) == expected, '候选程序版本和发布清单不符')
+
+
+def listeners(config):
+    with config.open(encoding='utf-8') as f:
+        for line in f:
+            if line.startswith('listen:'):
+                match = re.fullmatch(r'listen:\s*:(\d+(?:,\d+)*)\s*(?:#.*)?', line)
+                need(match, '此版本只支持管理器生成的单端口或逗号分隔的端口列表')
+                ports = tuple(map(int, match[1].split(',')))
+                need(all(1 <= p <= 65535 for p in ports) and len(set(ports)) == len(ports), '监听端口无效')
+                return ports
+    raise Problem('找不到 HY2 监听端口')
+
+
+def units():
+    output = command('systemctl', 'list-units', '--all', '--type=service', '--plain',
+                     '--no-pager', '--no-legend', 'hy2m-*.service')
+    result = {}
+    for row in output.splitlines():
+        fields = row.split()
+        if not fields:
+            continue
+        match = re.fullmatch(UNIT, fields[0])
+        need(match and len(fields) >= 4, '存在未知 HY2 实例，请先核实服务清单')
+        if fields[2] == 'inactive':
+            continue
+        need(fields[2:4] == ['active', 'running'], f'{fields[0]} 状态异常，请先诊断')
+        result[fields[0]] = listeners(CONFIG/(match[1]+'.yaml'))
+    need(result, '没有运行中的托管节点，不自动更换核心')
+    return result
+
+
+def redirected(rules, extra, base):
+    # Only a PREROUTING rule proves incoming traffic is mapped. OUTPUT is insufficient.
+    in_pre = False
+    for line in rules.splitlines():
+        if 'hook prerouting' in line:
+            in_pre = True
+        elif line.strip() == '}':
+            in_pre = False
+        elif in_pre:
+            r = re.search(r'udp dport (\d+)(?:-(\d+))?\s+redirect to :(\d+)\b', line)
+            if r and int(r[1]) <= extra <= int(r[2] or r[1]) and int(r[3]) == base:
+                return True
+    return False
+
+
+def healthy(expected):
+    sockets = command('ss', '-Hlunp').splitlines()
+    rules = None
+    for name, ports in expected.items():
+        info = command('systemctl', 'show', name, '-p', 'MainPID', '-p', 'ActiveState', '-p', 'SubState')
+        props = dict(line.split('=', 1) for line in info.splitlines() if '=' in line)
+        pid = props.get('MainPID', '0')
+        if not (props.get('ActiveState') == 'active' and props.get('SubState') == 'running'
+                and pid.isdigit() and int(pid) > 1):
+            return False
+        try:
+            if not os.path.samefile(f'/proc/{pid}/exe', TARGET['core']):
+                return False
+        except FileNotFoundError:
+            return False
+        base = min(ports)
+        if not any(len(row.split()) >= 4 and row.split()[3].endswith(':'+str(base)) and
+                   f'pid={pid},' in row for row in sockets):
+            return False
+        for extra in set(ports) - {base}:
+            if rules is None:
+                rules = command('nft', 'list', 'ruleset')
+            if not redirected(rules, extra, base):
+                return False
+    return True
+
+
+def reset_limits(active):
+    # A broken candidate can hit systemd's start limit before rollback.
+    try:
+        command('systemctl', 'reset-failed', *active)
+    except Problem:
+        pass  # still try the restart and check the actual result
+
+
+def restart(active):
+    command('systemctl', 'restart', *active, timeout=90)
+    consecutive = 0
+    for _ in range(12):
+        time.sleep(1)
+        consecutive = consecutive + 1 if healthy(active) else 0
+        if consecutive >= 3:
+            return
+    raise Problem('服务、运行版本、UDP 端口或转发规则未通过检查')
+
+
+def approve(message, yes):
+    print(message, flush=True)
+    if not yes:
+        try:
+            with open('/dev/tty', encoding='utf-8') as tty:
+                print('确认执行？[y/N] ', end='', flush=True)
+                answer = tty.readline().strip().lower()
+        except OSError:
+            raise Problem('没有交互终端，未做修改；自动化需明确传入 --yes') from None
+        need(answer in ('y', 'yes'), '用户已取消')
+
+
+def file_sync(p):
+    with p.open('r+b') as f:
+        os.fsync(f.fileno())
+
+
+def write_atomic(p, data, mode=0o600):
+    with tempfile.TemporaryDirectory(dir=p.parent, prefix='.hy2m-') as d:
+        temp = Path(d)/'new'
+        temp.write_bytes(data)
+        if os.name == 'posix':
+            temp.chmod(mode)
+        file_sync(temp)
+        os.replace(temp, p)
+
+
+def restore_copy(src, dst):
+    with tempfile.TemporaryDirectory(dir=dst.parent, prefix='.hy2m-') as d:
+        staged = Path(d)/'saved'
+        shutil.copyfile(src, staged)
+        if os.name == 'posix':
+            staged.chmod(0o755)
+        file_sync(staged)
+        os.replace(staged, dst)
+
+
+def swap(kind, candidate, active):
+    target = TARGET[kind]
+    cache = target.parent / ('.' + target.name + '-backups')
+    cache.mkdir(mode=0o700, exist_ok=True)
+    trusted(cache, True)
+    old_hash = digest(target)
+    saved = cache/old_hash
+    if not saved.exists():
+        restore_copy(target, saved)
+    trusted(saved)
+    need(digest(saved) == old_hash, '备份校验失败')
+    marker = cache/'previous'
+    pending = cache/'pending'
+    write_atomic(pending, json.dumps({'sha': old_hash, 'services': list(active)}).encode())
+    try:
+        os.replace(candidate, target)
+        if active:
+            restart(active)
+        os.replace(pending, marker)
+    except BaseException as exc:
+        if candidate.exists():
+            pending.unlink(missing_ok=True)
+            raise Problem('未能替换程序，原文件未变') from exc
+        print('切换失败，恢复原程序并复检……', file=sys.stderr)
+        try:
+            restore_copy(saved, target)
+            need(digest(target) == old_hash, '恢复文件校验失败')
+            if active:
+                reset_limits(active)
+                restart(active)
+            pending.unlink(missing_ok=True)
+        except BaseException:
+            raise Problem(f'自动恢复未通过复检，保留备份 {saved}；请立即检查服务') from None
+        raise Problem('已恢复原程序；本次操作未生效') from exc
+
+
+def switch(kind, action, yes, local=None):
+    target = TARGET[kind]
+    trusted(target.parent, True)
+    exists = target.exists()
+    need(exists or (local and not target.is_symlink()), f'未安装 {kind}')
+    if exists:
+        trusted(target)
+    current = '未安装'
+    if exists:
+        try:
+            current = version(kind, target)
+        except Problem:
+            if action != 'rollback':
+                raise
+            current = '版本异常'
+    cache = target.parent / ('.' + target.name + '-backups')
+    pending = cache/'pending'
+    if cache.exists():
+        trusted(cache, True)
+    recovering = pending.exists()
+    need(not recovering or action == 'rollback', '上次操作被中断，请先执行 rollback')
+    if local:
+        need(kind == 'manager', '本地安装只适用于管理器')
+        source_file = local
+        new, sha = version(kind, local), digest(local)
+        if exists and sha == digest(target):
+            print('管理器已安装，无需更改。')
+            return
+        need(not exists or numbers(new) >= numbers(current), '禁止通过安装器降级')
+    elif action == 'rollback':
+        pointer = pending if recovering else cache/'previous'
+        trusted(pointer)
+        backup = json.loads(pointer.read_text('ascii'))
+        sha = backup['sha']
+        need(re.fullmatch('[0-9a-f]{64}', sha), '回滚记录无效')
+        source_file = cache/sha
+        trusted(source_file)
+        need(digest(source_file) == sha, '回滚文件校验失败')
+        new = version(kind, source_file)
+    else:
+        new, record = release(kind)
+        if numbers(new) <= numbers(current):
+            print(f'{kind} 当前 {current}，正式版 {new}，无需升级。')
+            return
+        url, sha = source(kind, new, record)
+    active = {}
+    if kind == 'core':
+        if recovering:
+            for name in backup['services']:
+                match = re.fullmatch(UNIT, name)
+                need(match, '中断记录中的服务名不正确')
+                active[name] = listeners(CONFIG/(match[1]+'.yaml'))
+            need(active, '中断记录没有服务信息')
+        else:
+            active = units()
+            need(healthy(active), '升级前检查未通过；保持原样')
+    notice = '将短暂重启：' + ', '.join(active) if active else '不会重启 HY2。'
+    approve(f'{kind}: {current} → {new}。{notice}', yes)
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix='.hy2m-') as d:
+        stage = Path(d)/target.name
+        if local or action == 'rollback':
+            shutil.copyfile(source_file, stage)
+        else:
+            fetch(url, stage)
+        need(digest(stage) == sha, 'SHA256 不符，未替换任何程序')
+        if os.name == 'posix':
+            stage.chmod(0o755)
+        validate(kind, stage, new)
+        file_sync(stage)
+        if active and not recovering:
+            need(units() == active and healthy(active), '下载期间服务发生变化，已停止')
+        if recovering:
+            os.replace(stage, target)
+            if active:
+                reset_limits(active)
+                restart(active)
+            pending.unlink()
+        elif exists:
+            swap(kind, stage, active)
+        else:
+            os.replace(stage, target)
+    print(f'{kind} {new} 已生效。' + ('请从外部客户端复测公网 UDP。' if active else '请重新打开菜单。'))
+
+
+def sync_port(node, port, yes):
+    need(re.fullmatch(r'direct|isp[1-9][0-9]*', node) and 1 <= port <= 65535, '节点或端口无效')
+    state = NODES/(node+'.env')
+    export = EXPORT/('hy2-'+node+'.txt')
+    for parent in (NODES, EXPORT):
+        trusted(parent, True)
+    for p in (state, export):
+        trusted(p, private=True)
+    data = state.read_bytes()
+    fields = dict(s.split(b'=', 1) for s in data.splitlines() if b'=' in s)
+    need(fields.get(b'ID') == node.encode() and fields.get(b'URI_FILE') == os.fsencode(export), '记录路径或节点不一致')
+    need(fields.get(b'NETWORK_MODE') == b'normal', 'NAT 节点需先单独核对服务商映射，不自动更改')
+    for other in NODES.glob('*.env'):
+        if other == state:
+            continue
+        trusted(other, private=True)
+        need(b'PUBLIC_PORT=' + str(port).encode() not in other.read_bytes().splitlines(), '端口已登记给其他节点')
+    unit = 'hy2m-'+node+'.service'
+    ports = listeners(CONFIG/(node+'.yaml'))
+    need(port in ports and healthy({unit: ports}), '目标端口未配置或服务未就绪，不会擅自开端口')
+    old = fields.get(b'PUBLIC_PORT', b'')
+    need(old.isdigit() and len(old) <= 5, '无效的公网端口记录')
+    before = export.read_bytes()
+    uri = re.fullmatch(rb'(hysteria2://[^@\s]+@[^:/\s]+:)(\d{1,5})(/[^\s]*\n?)', before)
+    need(uri and uri[2] in (old, str(port).encode()), '导出文件与记录不一致，未修改')
+    replacement = str(port).encode()
+    new_state, count = re.subn(rb'(?m)^PUBLIC_PORT=\d+$', b'PUBLIC_PORT='+replacement, data)
+    need(count == 1, '端口记录不唯一')
+    if new_state == data and uri[2] == replacement:
+        print('端口已经一致。')
+        return
+    approve(f'{node}: 仅修改公网端口记录和导出链接 {int(old)} → {port}，不改监听、认证和防火墙。', yes)
+    need(state.read_bytes() == data and export.read_bytes() == before, '文件发生变化，已停止')
+    try:
+        write_atomic(export, uri[1]+replacement+uri[3])
+        write_atomic(state, new_state)
+    except BaseException:
+        if state.read_bytes() == new_state:
+            write_atomic(state, data)
+        if export.read_bytes() != before:
+            write_atomic(export, before)
+        raise
+    print('导出端口已同步。旧客户端不会被自动更改。')
+
+
+def health_report():
+    active = units()
+    for unit, ports in active.items():
+        print(f'{unit}: UDP ' + ','.join(map(str, ports)))
+    need(healthy(active), '托管进程、UDP 监听或转发规则异常')
+    print('服务和本机端口检查通过；公网 UDP 请使用外部设备单独验证。')
+    cert = CONFIG/'tls/fullchain.pem'
+    key = CONFIG/'tls/privkey.pem'
+    trusted(key)
+    need(not key.stat().st_mode & 0o007, '私钥可被其他用户访问')
+    command('openssl', 'x509', '-in', str(cert), '-checkend', '604800', '-noout')
+    print('私钥无其他用户权限，证书有效期大于 7 天。')
+    try:
+        command('systemctl', 'is-active', 'certbot.timer')
+        print('Certbot 定时器已启动，不代表续期部署一定成功。')
+    except Problem:
+        print('注意：未检测到活动的 Certbot 定时器，请检查续期方式。')
+    print('此检查不验证客户端密码、证书域名及运营商防火墙。')
+
+
+def main():
+    import fcntl
+    parser = argparse.ArgumentParser(prog='hy2-manager')
+    parser.add_argument('action', choices=['check-update','upgrade','rollback','sync-port','health','install-self'])
+    parser.add_argument('target', nargs='?')
+    parser.add_argument('port', type=int, nargs='?')
+    parser.add_argument('--yes', action='store_true')
+    a = parser.parse_args()
+    need(os.geteuid() == 0, '请使用 root')
+    os.umask(0o077)
+    os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
+    os.environ['LC_ALL'] = 'C'
+    trusted(APP, True)
+    fd = os.open(APP, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise Problem('已有维护操作正在进行') from None
+    if a.action == 'sync-port':
+        need(a.target and a.port, '用法：sync-port direct 8443')
+        sync_port(a.target, a.port, a.yes)
+        return
+    need(a.port is None, '参数错误')
+    if a.action == 'health':
+        need(not a.target, 'health 无需额外参数')
+        health_report()
+        return
+    if a.action == 'install-self':
+        need(a.target, '缺少管理器文件')
+        switch('manager', a.action, True, Path(a.target))
+        return
+    need(a.target in (None, 'manager', 'core'), '仅支持 core 或 manager')
+    if a.action == 'check-update':
+        for k in ([a.target] if a.target else ['core','manager']):
+            if TARGET[k].exists():
+                trusted(TARGET[k].parent, True)
+                trusted(TARGET[k])
+            current = version(k, TARGET[k]) if TARGET[k].exists() else '未安装'
+            latest, _ = release(k)
+            print(f'{k}: 本机 {current}，正式版 {latest}')
+    else:
+        switch(a.target or 'core', a.action, a.yes)
+
+
+if __name__ == '__main__':
+    def interrupted(signum, frame):
+        raise KeyboardInterrupt()
+    for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, interrupted)
+    try:
+        main()
+    except Problem as err:
+        sys.exit(f'维护未完成：{err}')
+    except KeyboardInterrupt:
+        sys.exit('维护已取消。')
+    except Exception as err:
+        sys.exit('维护失败：'+type(err).__name__+'；请检查权限、磁盘和网络。')
+HY2_UPDATE_PY
+}
+
 install_self() {
-  require_root; install -d -o root -g root -m 755 "$APP_DIR"; install -o root -g root -m 755 "$0" "$APP_DIR/hy2-manager"; ln -sfn "$APP_DIR/hy2-manager" /usr/local/sbin/hy2-manager; ln -sfn /usr/local/sbin/hy2-manager /usr/local/bin/hy2-manager
+  require_root
+  local link
+  [[ $APP_DIR == /opt/hy2-isp-manager ]] || die "仅支持标准安装路径。"
+  for link in /usr/local/sbin/hy2-manager /usr/local/bin/hy2-manager; do
+    if [[ -e $link || -L $link ]]; then
+      [[ -L $link && $(readlink -f "$link") == "$APP_DIR/hy2-manager" ]] || die "$link 不是本项目的链接，拒绝覆盖。"
+    fi
+  done
+  [[ -d $APP_DIR ]] || install -d -o root -g root -m 755 "$APP_DIR"
+  maintenance install-self "$0"
+  [[ -L /usr/local/sbin/hy2-manager ]] || ln -s "$APP_DIR/hy2-manager" /usr/local/sbin/hy2-manager
+  [[ -L /usr/local/bin/hy2-manager ]] || ln -s /usr/local/sbin/hy2-manager /usr/local/bin/hy2-manager
   ok "管理器已安装：运行 sudo hy2-manager"
+}
+
+sync_port_menu() {
+  local node port
+  node=$(ask "校正导出端口" "节点 ID（例如 direct、isp1）" "direct") || return $?
+  port=$(ask_valid_port "校正导出端口" "已配置且通过外部测试的端口" "") || return $?
+  maintenance sync-port "$node" "$port"
+}
+
+update_menu() {
+  local c
+  c=$(choose "更新与恢复" "管理器和核心分开维护，操作前会提示确认" \
+    1 "检查更新（只读）" 2 "一键升级 HY2 核心" 3 "一键升级管理器" \
+    4 "回滚 HY2 核心" 5 "回滚管理器" 6 "校正导出端口（不改监听）" 7 "本机健康检查（只读）" 0 "返回") || return
+  case $c in
+    1) maintenance check-update ;;
+    2) maintenance upgrade core ;;
+    3) maintenance upgrade manager ;;
+    4) maintenance rollback core ;;
+    5) maintenance rollback manager ;;
+    6) sync_port_menu ;;
+    7) maintenance health ;;
+    0) return ;;
+    *) warn "无效选择。" ;;
+  esac
 }
 
 main_menu() {
   local c
   while true; do
-    c=$(choose "$APP_NAME $APP_VERSION" "请选择操作" 1 "全新安装" 2 "创建/补建 HY2 直连节点" 3 "添加 ISP SOCKS5 全局节点" 4 "更换现有 ISP SOCKS5" 5 "查看节点与二维码" 6 "查看状态" 7 "一键诊断" 8 "删除指定节点" 9 "备份当前配置" 10 "卸载" 0 "退出") || return
+    c=$(choose "$APP_NAME $APP_VERSION" "请选择操作" 1 "全新安装" 2 "创建/补建 HY2 直连节点" 3 "添加 ISP SOCKS5 全局节点" 4 "更换现有 ISP SOCKS5" 5 "查看节点与二维码" 6 "查看状态" 7 "一键诊断" 8 "删除指定节点" 9 "备份当前配置" 10 "卸载" 11 "一键升级 / 回滚 / 校正端口" 0 "退出") || return
     case $c in
-      1) run_menu_action initial_install ;; 2) run_menu_action create_direct ;; 3) run_menu_action create_isp ;; 4) run_menu_action replace_isp ;; 5) run_menu_action show_nodes ;; 6) run_menu_action status_all ;; 7) run_menu_action diagnose ;; 8) run_menu_action remove_node ;; 9) run_menu_action make_backup ;; 10) run_menu_action uninstall_all; [[ -e /usr/local/sbin/hy2-manager ]] || return ;; 0) return ;; *) warn "无效选择。" ;;
+      1) run_menu_action initial_install ;; 2) run_menu_action create_direct ;; 3) run_menu_action create_isp ;; 4) run_menu_action replace_isp ;; 5) run_menu_action show_nodes ;; 6) run_menu_action status_all ;; 7) run_menu_action diagnose ;; 8) run_menu_action remove_node ;; 9) run_menu_action make_backup ;; 10) run_menu_action uninstall_all; [[ -e /usr/local/sbin/hy2-manager ]] || return ;; 11) run_menu_action update_menu ;; 0) return ;; *) warn "无效选择。" ;;
     esac
     is_tty && { printf '\n按 Enter 返回菜单……'; read -r; }
   done
@@ -775,6 +1341,11 @@ $APP_NAME $APP_VERSION
   sudo hy2-manager status
   sudo hy2-manager diagnose
   sudo hy2-manager backup
+  sudo hy2-manager health
+  sudo hy2-manager check-update [core|manager]
+  sudo hy2-manager upgrade [core|manager] [--yes]
+  sudo hy2-manager rollback [core|manager] [--yes]
+  sudo hy2-manager sync-port direct 8443 [--yes]
   sudo hy2-manager remove-node
   sudo hy2-manager uninstall
   sudo hy2-manager menu
@@ -786,6 +1357,7 @@ main() {
   case $cmd in -h|--help|help) usage; return ;; version|--version) printf '%s\n' "$APP_VERSION"; return ;; esac
   require_root
   case $cmd in
+    health|check-update|upgrade|rollback|sync-port) maintenance "$@" ;;
     install-self) install_self ;; install) initial_install ;; create-direct) create_direct ;; add-isp) create_isp ;; replace-isp) replace_isp ;; show) show_nodes ;; status) status_all ;; diagnose) diagnose ;; backup) make_backup ;; remove-node) remove_node ;; uninstall) uninstall_all ;; menu) main_menu ;; *) usage; exit 2 ;;
   esac
 }

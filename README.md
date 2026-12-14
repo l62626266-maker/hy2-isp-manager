@@ -8,7 +8,7 @@
 - Let’s Encrypt HTTP-01 与 Cloudflare DNS-01；
 - v2rayN URI、终端二维码、状态、诊断、备份和安全卸载。
 
-> 当前稳定版本：`v0.2.1`。已在 LXD NAT VPS 与 KVM 公网 VPS 验证输入重试、菜单错误隔离、证书、服务、节点独立状态、旧Direct兼容显示、SOCKS5 TCP认证、ISP出口、清理恢复及重启持久化。
+> v0.3.0 独立开发版，基于 v0.2.1。增加菜单 11：检查版本、分别升级或回滚管理器和核心、校正导出端口、本机健康检查。
 
 ## 支持环境
 
@@ -18,30 +18,53 @@
 - systemd
 - root 权限
 
-## 一键安装
+## 已有节点：只更新管理器
 
-固定版本发布后：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/l62626266-maker/hy2-isp-manager/v0.2.1/install.sh -o /tmp/hy2-install.sh
-bash -n /tmp/hy2-install.sh
-sudo bash /tmp/hy2-install.sh
-```
-
-也可以先克隆并检查：
+请解压可信来源的完整版本包，进入包含 `install.sh` 和 `hy2-manager` 的目录。先查看脚本，核对来自可信渠道的校验值，准备好 VPS 控制台。此版本是本地开发版，并不表示 GitHub 已经发布 v0.3.0。
 
 ```bash
-git clone https://github.com/l62626266-maker/hy2-isp-manager.git
-cd hy2-isp-manager
-bash -n install.sh hy2-manager
-sudo bash install.sh
+bash -n install.sh && bash -n hy2-manager
+sudo bash install.sh --install-only
+sudo hy2-manager version
+sudo hy2-manager health
+sudo hy2-manager check-update
 ```
 
-安装管理器后运行：
+不要选“全新安装”。上述安装步骤只升级管理器；不会重装节点或重启 HY2，也不会替你把已有核心升级到 2.14.0。管理器备份在 `/opt/hy2-isp-manager/.hy2-manager-backups/`。已有自定义版管理器请先自行保留副本。需要 Python 3.10+、curl、Bash 和 systemd；更新功能仅支持标准安装路径。
 
-```bash
-sudo hy2-manager
+## 菜单 11：更新与恢复
+
+| 操作 | 对应命令 | 注意事项 |
+|---|---|---|
+| 检查更新 | `sudo hy2-manager check-update` | 分别查询两个项目的正式 Release。不把证书守护器、草稿、预发布当成管理器更新。 |
+| 一键更新核心 | `sudo hy2-manager upgrade core` | 默认须确认；只短暂重启之前运行的托管节点，所有共享核心的活动节点会短暂断线。 |
+| 更新管理器 | `sudo hy2-manager upgrade manager` | 仅替换单文件管理器，不调用新安装脚本。退出旧菜单后重新运行。 |
+| 回滚 | `sudo hy2-manager rollback core` 或 `sudo hy2-manager rollback manager` | 无需联网，将上个程序恢复，配置不变。 |
+| 校正公开端口 | `sudo hy2-manager sync-port direct 8443` | 只适用于普通公网、已配置且已从外部验证的端口。不会修改监听、密钥、证书或防火墙。 |
+| 本机检查 | `sudo hy2-manager health` | 进程、UDP、附加端口转发、证书剩余期限、私钥文件权限、续期定时器。 |
+
+**核心更新不会修改节点配置。** 先核对系统架构和 GitHub 正式发布的 SHA256，再检查下载程序的版本。只接受新版；下载中服务状态变动则停止。程序先在同一文件系统暂存，再备份旧版、原子替换并连续三次检查。失败时尝试恢复旧版并复检。确认提示没有终端时默认拒绝；自动化明确加 `--yes` 才会跳过确认。不要与备份恢复、编辑节点、证书部署并行执行。
+
+- 支持管理器生成的 `listen: :443` 与 `listen: :443,8443`。多端口需要 nftables 的入站转发规则；只有 iptables、端口区间或自定义监听地址的部署不自动更新。
+- 备份分别放在程序旁的隐藏目录 `.hysteria-backups` 和 `.hy2-manager-backups`，不要随意删除。只有上次切换的指针可直接回滚；程序备份不能代替 VPS 快照。配置和证书仍由原有备份流程管理。
+- 如果更新中断并提示 pending，先执行对应的回滚。若当前管理器无法启动，可从可信的本地发布包运行 `sudo bash ./hy2-manager rollback manager`。如果自动恢复也失败，应停止重试，用控制台检查服务及快照。
+- 本地版本号高于 GitHub 已发布版本时，检查不会主动降级。新版本管理器必须在正式 tag 提供同版本 `install.sh` 和被其 SHA256 固定的 `hy2-manager`。校验值和文件来自同一上游，不替代独立的代码签名。
+
+### 双端口与客户端验证
+
+例如服务配置已是 `listen: :443,8443`，但旧版管理器显示内外端口均为 443。先在 v2rayN 确认 8443 可以连接，再运行 `sudo hy2-manager sync-port direct 8443`。这会保留内部 443，只把已有记录和导出链接的公网端口改成 8443，二维码随之更新。不自动改远程客户端。对于 NAT，请先核对服务商的端口映射。
+
+使用支持 QUIC 的 PowerShell 7.4+，在自己的电脑上运行（替换成自己的域名）：
+
+```powershell
+./scripts/test-hy2.ps1 -ServerName node.example.com -Port 8443
 ```
+
+默认使用正常网络路由。可用 `-Address` 指定 DNS 目标，仍严格校验域名；可选 `-LocalAddress` 指定本机测试源地址。此脚本仅验证未启用混淆的 QUIC 和 TLS 1.3，**不读取节点密码、不验证账号、也不代表出口可用**。最终用 v2rayN 真连接测试和实际应用验收；Tcping 不能验证 UDP。握手耗时、网页测试耗时和线路往返时间不是同一指标。
+
+## 全新安装
+
+在包含两个安装文件的目录运行 `sudo bash install.sh`，按菜单配置节点。首次安装默认使用 v2.14.0，按官方清单校验。已有用户请勿使用全新安装。
 
 ## 交互与失败恢复
 
@@ -65,6 +88,7 @@ sudo hy2-manager
 8. 删除指定节点
 9. 备份当前配置
 10. 卸载
+11. 一键升级 / 回滚 / 校正端口
 0. 退出
 ```
 
@@ -211,7 +235,7 @@ QUIC rmem_max/wmem_max = 16 MiB（完整 VM 且内核允许时）
 
 ## 安全和回滚
 
-- Hysteria 固定为 `v2.12.2`，并使用官方 `hashes.txt` 校验 SHA256。
+- 全新安装固定 Hysteria `v2.14.0`，使用官方 `hashes.txt` 校验；后续升级仅在手动确认后使用正式 Release 的 SHA256。
 - manager 的联网安装固定 Git tag，并校验内嵌 SHA256。
 - 服务使用低权限 `hysteria` 账户和 systemd 沙箱。
 - ISP 凭据隐藏输入。
@@ -221,7 +245,9 @@ QUIC rmem_max/wmem_max = 16 MiB（完整 VM 且内核允许时）
 
 ## 测试
 
-本地测试：
+离线维护测试：`python3 -B tests/maintenance.py`（模拟服务/故障，不调用真实 systemd，不下载核心）。集成测试仅限一次性 Linux 环境，不要在生产节点直接运行原有测试脚本。
+
+其他测试：
 
 ```bash
 bash tests/run.sh
