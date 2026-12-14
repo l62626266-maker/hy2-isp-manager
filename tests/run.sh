@@ -92,7 +92,7 @@ grep -Fq 'INSTALL_SESSION=' hy2-manager && grep -Fq '已恢复非敏感安装进
 grep -Fq 'SOCKS5 测试失败，是否重新输入' hy2-manager && pass "SOCKS failure retry path" || fail "SOCKS failure retry path"
 
 # Node inventory must remain independent: deleting ISP cannot hide Direct.
-rm -rf "$NODE_DIR"; mkdir -p "$NODE_DIR" "$EXPORT_DIR" "$HYSTERIA_DIR"
+command rm -rf "$NODE_DIR"; mkdir -p "$NODE_DIR" "$EXPORT_DIR" "$HYSTERIA_DIR"
 printf 'direct-uri\n' >"$EXPORT_DIR/direct.txt"; printf 'isp-uri\n' >"$EXPORT_DIR/isp1.txt"
 printf 'direct-config\n' >"$HYSTERIA_DIR/direct.yaml"; printf 'isp-config\n' >"$HYSTERIA_DIR/isp1.yaml"
 save_node direct direct HY2-Direct 443 443 hy2m-direct.service "$HYSTERIA_DIR/direct.yaml" "$EXPORT_DIR/direct.txt" normal

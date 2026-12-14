@@ -289,7 +289,7 @@ check_dns() {
 certificate_http() {
   local domain=$1 email=$2
   if ! port_free 80 tcp; then warn "内部 TCP 80 被占用，无法使用 HTTP-01。"; return 1; fi
-  open_firewall 80 tcp
+  open_firewall 80 tcp || return 1
   local args=(certonly --standalone --preferred-challenges http --non-interactive --agree-tos -d "$domain")
   [[ -n $email ]] && args+=(--email "$email") || args+=(--register-unsafely-without-email)
   certbot "${args[@]}" || { warn "HTTP-01 证书签发失败。"; return 1; }
@@ -411,7 +411,7 @@ start_checked() {
     if systemctl is-active --quiet "$service" && ss -lunH | awk '{print $4}' | grep -Eq "(^|:)${port}$"; then return 0; fi
     sleep 1
   done
-  journalctl -u "$service" -n 40 --no-pager >&2 || true; return 1
+  warn "$service 启动检查未通过。请在本机查看日志，不要分享包含密码的原文。"; return 1
 }
 
 save_node() {
@@ -561,6 +561,7 @@ replace_isp() {
   f="$NODE_DIR/$id.env"
   # shellcheck disable=SC1090
   source "$f"
+  [[ ! -e $STATE_DIR/recovery/$id.pending ]] || die "请先执行 hy2m restore $id"
   old_name=$NAME; old_listen=$LISTEN_PORT; old_public=$PUBLIC_PORT; old_service=$SERVICE; old_config=$CONFIG; old_uri=$URI_FILE; old_mode=$NETWORK_MODE
   auth=$(awk -F'"' '/^[[:space:]]*password:/{print $2; exit}' "$old_config")
   [[ $auth =~ ^[0-9a-f]{48}$ ]] || die "无法安全读取现有 HY2 认证信息。"
@@ -681,6 +682,7 @@ remove_node() {
   unset SERVICE CONFIG URI_FILE LISTEN_PORT
   # shellcheck disable=SC1090
   source "$f"
+  [[ ! -e $STATE_DIR/recovery/$id.pending ]] || die "请先执行 hy2m restore $id"
   confirm "确定删除 $id？不会删除 SSH。" || return
   local ports p
   ports=$(configured_ports "$CONFIG")
@@ -694,6 +696,7 @@ remove_node() {
 
 uninstall_all() {
   [[ ! -e $STATE_DIR/tuning.json ]] || die "请先执行 hy2m tune restore，还原调优后再卸载。"
+  if compgen -G "$STATE_DIR/recovery/*.pending" >/dev/null; then die "有中断的节点操作，请先恢复。"; fi
   [[ -r $MANAGER_STATE ]] || die "未检测到安装状态。"; confirm "完整卸载本管理器创建的节点？SSH 和其他服务不会被修改。" || return
   make_backup; local f
   shopt -s nullglob
@@ -1167,6 +1170,7 @@ def switch(kind, action, yes, local=None):
 
 def sync_port(node, port, yes):
     need(re.fullmatch(r'direct|isp[1-9][0-9]*', node) and 1 <= port <= 65535, '节点或端口无效')
+    need(not (NODES.parent/'recovery'/(node+'.pending')).exists(), f'请先执行 hy2m restore {node}')
     state = NODES/(node+'.env')
     export = EXPORT/('hy2-'+node+'.txt')
     for parent in (NODES, EXPORT):
@@ -1512,6 +1516,7 @@ def api_owned(unit, port):
 
 def totals(online, traffic):
     need(isinstance(online,dict) and isinstance(traffic,dict), '统计响应格式不符')
+    need(all(isinstance(v,dict) and 'tx' in v and 'rx' in v for v in traffic.values()), '缺少流量计数器')
     values = list(online.values()) + [item[k] for item in traffic.values() for k in ('tx','rx')]
     need(all(type(x) is int and x>=0 for x in values), '非法计数器')
     return sum(online.values()),sum(v['tx'] for v in traffic.values()),sum(v['rx'] for v in traffic.values())
@@ -1857,7 +1862,7 @@ tune_menu() {
 
 firewall_port() {
   local action=${1:-} p=${2:-} cfg ports owned=no
-  valid_port "$p" && [[ $p != 0* ]] || die '请输入有效 UDP 端口。'
+  valid_port "$p" || die '请输入有效 UDP 端口。'
   ufw_active || die '仅支持已经启用的 UFW，不自动启用或切换防火墙。'
   for cfg in "$HYSTERIA_DIR"/direct.yaml "$HYSTERIA_DIR"/isp*.yaml; do
     ports=$(configured_ports "$cfg")
@@ -1869,7 +1874,7 @@ firewall_port() {
       confirm "确认允许入站 UDP $p？不涉及 TCP 或 SSH。" || return 0
       open_firewall "$p" udp ;;
     remove)
-      [[ -f $FIREWALL_STATE ]] && grep -Fxq "$p/udp" "$FIREWALL_STATE" || die '没有本管理器添加的规则。'
+      if [[ ! -f $FIREWALL_STATE ]] || ! grep -Fxq "$p/udp" "$FIREWALL_STATE"; then die '没有本管理器添加的规则。'; fi
       confirm "确认删除本工具登记的 UDP $p 规则？客户端可能断开。" || return 0
       close_firewall "$p" udp ;;
     *) die '用法：hy2m firewall allow|remove UDP端口' ;;
