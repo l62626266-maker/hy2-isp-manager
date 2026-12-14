@@ -10,6 +10,25 @@
 
 > v0.3.0 独立开发版，基于 v0.2.1。增加菜单 11：检查版本、分别升级或回滚管理器和核心、校正导出端口、本机健康检查。
 
+## 在已装 v0.2.1 的 VPS 上预览，不安装
+
+切换到 GitHub 开发分支不会更新你的服务器。下面是 **0.3.0 开发版的只读预览**。在已安装本项目的 VPS 上以 root 执行，先校验指定提交的脚本，再显示版本、自动进入菜单 11 并退出，最后做本机健康检查。临时文件会自动清除，不替换已安装的程序，不重启服务。
+
+```bash
+(
+  set -e
+  f=$(mktemp)
+  trap 'rm -f -- "$f"' EXIT
+  curl -qfsSL --proto '=https' --proto-redir '=https' --max-time 30 'https://raw.githubusercontent.com/l62626266-maker/hy2-isp-manager/2a28834b75910b5bcf0ac232ae547b7e91adf762/hy2-manager' -o "$f"
+  echo '2612a7ba1907a592834f4c6bfa0f77a0992b07d0652d48b505543df77372951d  '"$f" | sha256sum -c -
+  bash "$f" version
+  printf '11\n0\n0\n' | bash "$f" menu
+  bash "$f" health
+)
+```
+
+应看到 `0.3.0`、`11) 一键升级 / 回滚 / 校正端口` 和健康检查结果。之后再执行 `hy2-manager version` 显示原版本是正常的。需要保留新菜单时才执行下面的“只更新管理器”。
+
 ## 支持环境
 
 - Debian 12 / 13
@@ -20,7 +39,7 @@
 
 ## 已有节点：只更新管理器
 
-请解压可信来源的完整版本包，进入包含 `install.sh` 和 `hy2-manager` 的目录。先查看脚本，核对来自可信渠道的校验值，准备好 VPS 控制台。此版本是本地开发版，并不表示 GitHub 已经发布 v0.3.0。
+请解压可信来源的完整版本包，进入包含 `install.sh` 和 `hy2-manager` 的目录。先查看脚本，核对来自可信渠道的校验值，准备好 VPS 控制台。此版本是开发分支的预览版，尚未发布 v0.3.0 正式版。
 
 ```bash
 bash -n install.sh && bash -n hy2-manager
