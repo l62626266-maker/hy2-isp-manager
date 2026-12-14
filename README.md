@@ -1,6 +1,8 @@
-# HY2 ISP Manager · v0.5.1
+# HY2 ISP Manager · v0.5.2
 
 在 Linux VPS 上管理 Hysteria 2 直连和 ISP SOCKS5 全局节点。支持普通公网与 NAT 映射、自动申请证书、按节点设置混淆与端口跳跃。**已有节点只装管理器即可，不需要重建。**
+
+> **服务器显示正常，电脑却连不上？** 先在电脑双击 [hy-check.cmd](#电脑自动检测与推荐端口)。工具用真正的 HY2 登录逐个测试已配置的固定端口；仅推荐已通过的端口，无需猜测或手改链接。
 
 ## 快速开始
 
@@ -8,10 +10,10 @@
 
 **已下载完整包**：核对来源，在解压目录运行 `sha256sum -c SHA256SUMS`，通过后执行 `sudo bash install.sh`。
 
-**在线安装**：先审查 [固定版本安装器](https://github.com/l62626266-maker/hy2-isp-manager/blob/628d4a9d6cdeaeae2762eb8102d4057f1c18b616/install.sh)。在有 curl、Bash、Python 3.10+ 的目标服务器复制整行，下载成功后才执行。安装器校验管理器版本和 SHA256，再打开首页。这里只安装管理器，不自动安装或重启节点。
+**在线安装**：先审查 [固定版本安装器](https://github.com/l62626266-maker/hy2-isp-manager/blob/04f2e44f881ba1b7c5f034b46779879768a182f3/install.sh)。在有 curl、Bash、Python 3.10+ 的目标服务器复制整行，下载成功后才执行。安装器校验管理器版本和 SHA256，再打开首页。这里只安装管理器，不自动安装或重启节点。
 
 ```bash
-x=$(curl -qfsS https://raw.githubusercontent.com/l62626266-maker/hy2-isp-manager/628d4a9d6cdeaeae2762eb8102d4057f1c18b616/install.sh) && sudo bash -c "$x"
+x=$(curl -qfsS https://raw.githubusercontent.com/l62626266-maker/hy2-isp-manager/04f2e44f881ba1b7c5f034b46779879768a182f3/install.sh) && sudo bash -c "$x"
 ```
 
 | 首页 | 做什么 |
@@ -22,15 +24,16 @@ x=$(curl -qfsS https://raw.githubusercontent.com/l62626266-maker/hy2-isp-manager
 | 4 | 高级管理，保留原来的 1–16 项 |
 | 5 | 二维码、TXT、YAML、旧节点、指定端口等 |
 | 6 | 看服务、混淆、跳跃、监听端口和导出端口，不显示密码 |
+| 7 | 查看电脑实测方法（也可输入 `hy probe`），区分服务器状态和客户端可用性 |
 
 - **新机器**：先做快照。准备好域名、DNS 和可用的 UDP 端口，首页选 1。普通公网和证书验证方式可按回车接受建议；域名、必要的凭据和实际映射仍需本人填写。
-- **已有节点**：不要重装。先选 6 查看状态；用 5 → 8 试用另一个已配置的固定端口。客户端实测通过后，可用 4 → 11 → 6 校正默认导出端口。不会重启节点或改防火墙。
+- **已有节点**：不要重装。先选 6 查看状态；选 7 查看电脑实测方法。默认端口不通时，可先复制推荐链接到 v2rayN 实测，再决定是否校正默认导出。不会自动重启节点或改防火墙。
 - **只装管理器，不打开菜单**：在完整包目录执行 `sudo bash install.sh --install-only`。只用旧版的在线更新功能升级时不会自动创建新快捷命令，运行一次上面的安装器即可补齐。
 - 安装器和摘要来自同一上游，不能代替独立签名。不要直接执行移动分支上的脚本。
 
 ### 固定提交预览或安装
 
-在 Linux 上以 root 执行。先审查 [管理器源码](https://github.com/l62626266-maker/hy2-isp-manager/blob/3ba48bf85927b6faf036a713aeb76161b075a9fb/hy2-manager)。保留 `mode=preview` 只打印版本和帮助；需要安装时改成 `mode=install`。两种模式都不替换 HY2 核心。
+在 Linux 上以 root 执行。先审查 [管理器源码](https://github.com/l62626266-maker/hy2-isp-manager/blob/c5d8c4d816ba2bb3afeea11c4eff91d059fe0656/hy2-manager)。保留 `mode=preview` 只打印版本和帮助；需要安装时改成 `mode=install`。两种模式都不替换 HY2 核心。
 
 ```bash
 (
@@ -38,8 +41,8 @@ x=$(curl -qfsS https://raw.githubusercontent.com/l62626266-maker/hy2-isp-manager
   set -eu
   f=$(mktemp)
   trap 'rm -f -- "$f"' EXIT
-  curl -qfsSL --proto '=https' --proto-redir '=https' --max-time 60 'https://raw.githubusercontent.com/l62626266-maker/hy2-isp-manager/3ba48bf85927b6faf036a713aeb76161b075a9fb/hy2-manager' -o "$f"
-  printf '%s  %s\n' '671a884ed3cbb00b11192f92e684a76876437c53af108f640fc3810b590807b5' "$f" | sha256sum -c -
+  curl -qfsSL --proto '=https' --proto-redir '=https' --max-time 60 'https://raw.githubusercontent.com/l62626266-maker/hy2-isp-manager/c5d8c4d816ba2bb3afeea11c4eff91d059fe0656/hy2-manager' -o "$f"
+  printf '%s  %s\n' '306ec9e641b7d03d8d95a16bd67be2edc2ff4ca71a8d1775c604d31aad6975f9' "$f" | sha256sum -c -
   bash -n "$f"
   if [ "$mode" = install ]; then
     bash "$f" install-self
@@ -149,11 +152,30 @@ sudo hy2-manager check-update
 - 如果更新中断并提示 pending，先执行对应的回滚。若当前管理器无法启动，可从可信的本地发布包运行 `sudo bash ./hy2-manager rollback manager`。如果自动恢复也失败，应停止重试，用控制台检查服务及快照。
 - 本地版本号高于 GitHub 已发布版本时，检查不会主动降级。新版本管理器必须在正式 tag 提供同版本 `install.sh` 和被其 SHA256 固定的 `hy2-manager`。校验值和文件来自同一上游，不替代独立的代码签名。
 
-### 双端口与客户端验证
+## 电脑自动检测与推荐端口
+
+**如果只是想知道哪个端口能用，不必先改服务器。** 服务器只知道本机服务和监听是否正常，无法代替你电脑所在的网络。首页 7 是操作指引，实际检测在 Windows 上运行。
+
+1. 下载 [hy-check-windows.zip](https://github.com/l62626266-maker/hy2-isp-manager/releases/download/v0.5.2/hy-check-windows.zip)，核对校验值，解压到自己信任的可写目录。完整包中也有 `scripts/hy-check.cmd` 和 `scripts/hy-check.ps1`。
+2. 准备 Windows x64、PowerShell 7.4+、系统自带 OpenSSH 和 curl。使用你自己的 SSH 别名，先通过 Windows OpenSSH 核对 VPS 主机指纹、确认 root 密钥登录成功。工具不要求密码，不支持跳板、转发或自动信任陌生主机。
+3. **双击 hy-check.cmd**，填写 SSH 别名，不填链接或密码。核对服务器后输入 **1**。默认检查直连节点。检查 ISP 节点可执行 `pwsh -NoProfile -File ./hy-check.ps1 -Server my-vps -Node isp1`，替换为你自己的别名和编号。
+4. 首次使用会下载并校验 [官方 HY2 v2.14.0 Windows amd64](https://github.com/HyNetworks/hysteria/releases/download/app/v2.14.0/hysteria-windows-amd64.exe)（约 25 MB）。也可提前把这个文件放在脚本旁边。SHA256：`6ee18e99f826670a249ad20400c536900cb6fb5369237e30768df9032ac92d80`。其他版本或校验失败时不运行。
+5. **先测系统线路**。若全部失败且存在唯一可区分的实体网卡，才询问是否另行直连复测。只在允许直接访问时输入 **1**。直连会让服务器看到直连来源，不代表 v2rayN 的 TUN 线路也能访问。不会修改路由、代理或网卡设置。
+6. **复制和校正分开确认**。看到推荐结果后，关闭剪贴板历史和同步，按 **1** 复制链接，在 v2rayN 按 **Ctrl+V** 导入，选中新节点实测。保留旧节点作对照。只有在客户端确认可用后，再输入 **1** 校正默认导出；其他键跳过，不会自动改服务器。
+
+### 如何判定
+
+- 工具通过 SSH 取得当前节点的候选链接，只在内存中处理，使用当前密码、实际混淆设置和严格 TLS。通过本机回环转发，向 `www.gstatic.com/generate_204` 发起 HTTPS 请求，必要时改用 `cp.cloudflare.com/generate_204`。同一测试站连续两次返回 204 才算通过。时间是第二次 HTTPS 请求总耗时，不是线路延迟。
+- 已配置且已核对的固定端口最多 8 个，当前默认端口优先。如果默认可用就保留，否则选第一个通过的候选；全部失败不推荐、不写回。没有候选时不猜端口、不探测额外范围。证书、混淆、认证、DNS、路由和测试站异常都可能导致失败。
+- 例如服务配置为 `443,8443`，默认是 443：如果只有 8443 通过，复制的链接自动带 8443。校正只更新默认导出记录和基础链接，保留 443 和 8443 的监听，不重启节点。测试后配置、状态或基础链接已变化时拒绝写入，须重测。最近一次校正可用 `hy restore direct` 撤销。
+- 只支持解析到唯一 IPv4 地址的托管节点。普通公网测试已登记的固定端口；NAT 仅测试登记的公网映射；跳跃节点须用原生客户端实测，工具不遍历跳跃范围。服务器 v0.5.1 仅兼容普通公网固定端口直连节点的实测与复制；工具内校正要求 v0.5.2。
+- 所有诊断结果只代表本次网络。不会缓存“永久可用”状态，不会自动更新已导入的链接。开启或更换混淆后，旧链接不再匹配，请重新导入。没有 Windows 工具时，可在 VPS 首页 5 → 8 选择已配置端口单次导出，再在客户端做真连接测试。
+
+### 手动核对双端口
 
 例如服务配置已是 `listen: :443,8443`，但旧版管理器显示内外端口均为 443。先在 v2rayN 确认 8443 可以连接，再运行 `sudo hy2-manager sync-port direct 8443`。这会保留内部 443，只把已有记录和导出链接的公网端口改成 8443，二维码随之更新。不自动改远程客户端。对于 NAT，请先核对服务商的端口映射。 校正与节点运维共用最近一次快照；写入后会复核，失败尝试回滚。要撤销最近一次校正，可用 `hy restore direct`。已有 TXT、YAML 快照不随设置自动刷新。
 
-使用支持 QUIC 的 PowerShell 7.4+，在自己的电脑上运行（替换成自己的域名）：
+**仅限没有混淆的节点**，还可用支持 QUIC 的 PowerShell 7.4+ 测试标准握手（替换成自己的域名）：
 
 ```powershell
 ./scripts/test-hy2.ps1 -ServerName node.example.com -Port 8443
@@ -355,7 +377,9 @@ hy2m tune restore                    # 撤回本工具本次主机改动
 
 ## 测试
 
-64 项离线测试：`python3 -B tests/maintenance.py`、`python3 -B tests/operations.py` 和 `python3 -B tests/modes.py`。覆盖升级与回滚、主机和节点运维、模式切换、端口占用、密码校验、导出和敏感信息保护。
+70 项 Python 离线测试：`python3 -B tests/maintenance.py`、`python3 -B tests/operations.py` 和 `python3 -B tests/modes.py`。覆盖升级与回滚、主机和节点运维、模式切换、端口占用、密码校验、导出和敏感信息保护。
+
+另有 35 项 Windows 工具离线检查：`pwsh -NoProfile -File tests/client-check.ps1`。覆盖候选端口校验、兼容模式、推荐顺序、取消操作与写回限制，不连接真实服务器。
 
 其他测试：
 
@@ -364,7 +388,7 @@ bash tests/run.sh
 shellcheck -x hy2-manager install.sh tests/run.sh
 ```
 
-`tests/linux-lifecycle.sh` 和 `tests/transport-smoke.py` 仅供 GitHub 托管的一次性环境使用，不要在生产 VPS 运行。前者演练真实管理器 0.5.0 → 0.5.1 升级、回退与重复安装、节点恢复、核心升级与故障回退。后者使用独立网络命名空间、临时证书和真实 HY2 客户端/服务端，在回环地址验证四种配置、无标记混淆的双端口临时导出、代理数据往返及跳跃间隔后的通信，并用 .NET 校验 v2rayN 链接字段。这不等同于在具体版本的 v2rayN 图形界面上验收。
+`tests/linux-lifecycle.sh` 和 `tests/transport-smoke.py` 仅供 GitHub 托管的一次性环境使用，不要在生产 VPS 运行。前者演练真实管理器 0.5.1 → 0.5.2 升级、回退与重复安装、节点恢复、核心升级与故障回退。后者使用独立网络命名空间、临时证书和真实 HY2 客户端/服务端，在回环地址验证四种配置、无标记混淆的双端口临时导出、代理数据往返及跳跃间隔后的通信，并用 .NET 校验 v2rayN 链接字段。这不等同于在具体版本的 v2rayN 图形界面上验收。
 
 以下项目必须使用一次性 VPS 或快照进行真实集成测试：
 

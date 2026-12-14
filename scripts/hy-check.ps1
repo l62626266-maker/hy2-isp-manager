@@ -168,7 +168,7 @@ function Get-Offers([string]$Ssh,[string]$AliasName,[string]$Id,[string]$Consent
     return Read-Offers $text
 }
 
-function Get-DirectAdapter {
+function Get-DirectAdapter([Net.IPAddress]$Remote,[int]$Port) {
     $physical=@([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object {
         $_.OperationalStatus -eq 'Up' -and $_.NetworkInterfaceType -in ('Ethernet','Wireless80211') -and
         $_.GetIPProperties().GatewayAddresses.Count -gt 0 -and $_.Description -notmatch 'TUN|Virtual|VPN|Hyper-V|TAP|WireGuard'
@@ -177,6 +177,14 @@ function Get-DirectAdapter {
     $properties=$physical[0].GetIPProperties()
     $ips=@($properties.UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' })
     if ($ips.Count -ne 1) { return $null }
+    if ($Remote) {
+        # UDP connect chooses the default interface without transmitting a payload.
+        $route=[Net.Sockets.UdpClient]::new()
+        try {
+            $route.Connect($Remote,$Port)
+            if ($route.Client.LocalEndPoint.Address.Equals($ips[0].Address)) { return $null }
+        } catch { return $null } finally { $route.Dispose() }
+    }
     return [pscustomobject]@{Address=$ips[0].Address; Index=$properties.GetIPv4Properties().Index}
 }
 
@@ -360,7 +368,7 @@ function Start-HyCheck {
     $selected=Test-Route $offers $addresses[0] $client $curl $null
     $direct=$false
     if (!$selected) {
-        $adapter=Get-DirectAdapter
+        $adapter=Get-DirectAdapter $addresses[0] $default.Port
         if ($adapter) {
             Write-Host '系统线路未通过。可另用实体网卡直连复测，可能绕开本机 VPN，服务器将看到直连来源；不修改系统路由。'
             if ((Read-Host '1 同意直连复测，其他键跳过') -ceq '1') {
@@ -371,11 +379,12 @@ function Start-HyCheck {
     }
     if (!$selected) {
         Write-Host '没有验证通过的端口，不推荐、不修改。请核对客户端路由、混淆设置、服务和公网 UDP 放行。'
+        if ($offers.Items.Count -eq 1) { Write-Host '只登记了一个固定公网端口，无法自动选出备用端口。工具不会自行开放新端口。' }
         return
     }
     if ($direct) { Write-Host '仅实体网卡直连通过。若 v2rayN 仍失败，请核对 TUN 和节点地址的直连路由。' }
     Write-Host "推荐 UDP $selected。旧节点不用删除；变更混淆后请用新链接。"
-    if ($selected -ne $default.Port -and !$offers.State) { Write-Host '旧管理器仅支持本次选用，升级至 0.5.2 后可在这里校正默认端口。' }
+    if ($selected -ne $default.Port -and !$offers.State) { Write-Host '当前是 0.5.1。可复制推荐链接；要校正默认端口，选 VPS 首页 4 → 11 → 6，或将管理器升级至 0.5.2 后在这里确认。' }
     Write-Host '链接含密码。请关闭剪贴板历史和云同步，粘贴后清空剪贴板。'
     if ((Read-Host '1 复制推荐链接，其他键跳过') -ceq '1') {
         $chosen=@($offers.Items | Where-Object Port -eq $selected)
