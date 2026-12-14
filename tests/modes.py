@@ -216,6 +216,23 @@ class Modes(OperationsFixture):
         self.assertIn(self.query()['obfs-password'][0],yaml)
         self.assertNotIn(self.query()['obfs-password'][0],self.output.getvalue())
 
+    def test_clipboard_explicit_confirmation_and_terminal_only(self):
+        m=self.m
+        self.add_isp()
+        with self.assertRaises(m.Problem):
+            m.export_nodes(copy=True)
+        m.export_consent.assert_not_called()
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out), patch.object(out,'isatty',return_value=True), patch.dict(os.environ,TERM='xterm'):
+            m.export_nodes(copy=True)
+        m.export_consent.assert_called_once()
+        message=out.getvalue()
+        self.assertTrue(message.startswith('\033]52;c;') and message.endswith('\007'))
+        lines=m.base64.b64decode(message[len('\033]52;c;'):-1],validate=True).splitlines()
+        self.assertEqual(len(lines),2)
+        self.assertEqual(lines[0],self.export.read_bytes().strip())
+        self.assertNotIn(self.token.decode(),message)
+
     def test_qr_uses_same_uri_via_stdin_only(self):
         m=self.m
         self.mode('both','21000-21080')

@@ -60,6 +60,27 @@ def round_trip():
             check(client.recv(len(payload),socket.MSG_WAITALL)==payload[::-1],'incoming payload')
 
 
+def dotnet_import(uri,parts,span,key):
+    # Independent System.Uri/query contract, not a claim that the desktop GUI was tested.
+    import json
+    code = r"""
+    $ErrorActionPreference = 'Stop'
+    $fixture = ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd())
+    $url = [System.Uri]$fixture.uri
+    $q = [System.Web.HttpUtility]::ParseQueryString($url.Query)
+    if ($url.Scheme -ne 'hysteria2' -or $url.IdnHost -ne 'example.invalid' -or
+        $url.Port -ne 38445 -or $url.UserInfo -cne $fixture.auth -or
+        $q['sni'] -ne 'example.invalid' -or $q['insecure'] -ne '0' -or
+        [string]$q['mport'] -cne $fixture.span -or
+        [string]$q['obfs'] -cne $fixture.obfs -or
+        [string]$q['obfs-password'] -cne $fixture.key) {exit 2}
+    """
+    data=dict(uri=uri.decode('ascii').strip(),auth=parts.username,span=span,key=key,obfs='salamander' if key else '')
+    proc=subprocess.run(['pwsh','-NoLogo','-NoProfile','-NonInteractive','-Command',code],
+                        input=json.dumps(data).encode(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15)
+    check(proc.returncode==0,'v2rayN URI field contract failed in .NET')
+
+
 def main():
     check(os.getenv('GITHUB_ACTIONS')=='true' and os.getenv('RUNNER_ENVIRONMENT')=='github-hosted'
           and os.getenv('GITHUB_EVENT_NAME')=='push' and os.geteuid()==0,'disposable CI only')
@@ -89,6 +110,7 @@ def main():
             opts=SimpleNamespace(custom_key=False,new_key=False,span='40100-40107' if hop else None,interval=5 if hop else None)
             config,state,uri=m.node_settings('direct','mode',mode,before,opts)
             parts,_,span,seconds,key=m.managed_link(config,state,uri)
+            dotnet_import(uri,parts,span,key)
             server.write_bytes(config)
             raw=m.client_yaml(parts,span,seconds,key)
             # Substitute the isolated address and trust just this fixture's self-signed certificate.

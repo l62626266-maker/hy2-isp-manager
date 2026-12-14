@@ -4,7 +4,7 @@ umask 077
 
 readonly VERSION="v0.5.0"
 readonly REPO="l62626266-maker/hy2-isp-manager"
-readonly MANAGER_SHA256="0a26c20187ff98f717ca8bd15a21f9bf5d1811b312d0be4532aa2ae68a3ee2c8"
+readonly MANAGER_SHA256="91ecfb55c9a86b2698fbd6f74ea4cbe29df0dd53e1d8fb06c4acccebdf2b1b29"
 
 die() { printf '错误：%s\n' "$*" >&2; exit 1; }
 [[ ${EUID:-$(id -u)} -eq 0 ]] || die "请使用 root 运行。"

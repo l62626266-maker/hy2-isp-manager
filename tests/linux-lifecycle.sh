@@ -94,6 +94,14 @@ $cli quic direct latency --yes
 $cli restore direct --yes
 $cli health
 systemctl reset-failed "$unit"
+# Check the real installed CLI, guarded export and rollback for this node.
+$cli mode direct obfs --yes
+grep -qx '  type: salamander' "$cfg"
+if $cli export --yes >/dev/null 2>&1; then exit 1; fi
+$cli restore direct --yes
+[[ $(sha256sum "$uri") == "$previous" ]]
+$cli health
+systemctl reset-failed "$unit"
 $cli back core --yes
 $cli health
 python3 -I -B - <<'PY'
