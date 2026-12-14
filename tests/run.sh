@@ -129,7 +129,8 @@ ss() { return 0; }
 if port_free 8443 udp; then fail "reserve redirected UDP port"; else pass "reserve redirected UDP port"; fi
 check "unassigned UDP port available" port_free 8444 udp
 
-# Exercise the menu's authorization boundaries without accessing a real firewall.
+# The sourced firewall_port function invokes these mocks by name inside this subshell.
+# shellcheck disable=SC2317
 test_firewall() (
   TEST_CONFIRM=yes
   ufw_active() { return 0; }

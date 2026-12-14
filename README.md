@@ -8,38 +8,69 @@
 - Let’s Encrypt HTTP-01 与 Cloudflare DNS-01；
 - v2rayN URI、终端二维码、状态、诊断、备份和安全卸载。
 
-> v0.3.0 独立开发版，基于 v0.2.1。增加菜单 11：检查版本、分别升级或回滚管理器和核心、校正导出端口、本机健康检查。
+> **v0.4.0-dev 开发版**，继承 v0.3.0 的独立升级与回滚。只在专用分支开发，未发布正式版。切换 GitHub 分支不会更新服务器。
 
-## 在已装 v0.2.1 的 VPS 上预览，不安装
+## 快速开始
 
-切换到 GitHub 开发分支不会更新你的服务器。下面是 **0.3.0 开发版的只读预览**。在已安装本项目的 VPS 上以 root 执行，先校验指定提交的脚本，再显示版本、自动进入菜单 11 并退出，最后做本机健康检查。临时文件会自动清除，不替换已安装的程序，不重启服务。
+拿到经过核对的完整项目包后，在包含 `install.sh` 和 `hy2-manager` 的目录里执行 **`sudo bash install.sh`**。安装器先核对同目录管理器的 SHA256，再打开菜单。之后输入 **`sudo hy2m`** 即可。老命令 `hy2-manager` 继续有效。
+
+- **全新系统**：建议先做快照。安装菜单后选 1，准备域名、DNS 和可用 UDP 端口。仅第一次安装节点时才会安装依赖和核心；默认不改网络参数和 Swap。
+- **已有节点**：不要重装节点。用 `sudo bash install.sh --install-only` 只装管理器，再运行 `sudo hy2m check`。端口变更或更换密钥后，客户端不会自动更新。
+- **只想预览**：下面的命令默认只打印版本、菜单帮助。已有标准安装时也可运行 `check`。不从移动分支直接执行脚本。没有 v0.4.0 正式 tag 时不要单独下载 `install.sh` 执行远程安装。
+
+### 固定提交预览或安装
+
+在 Linux 上以 root 执行。先审查 [本次管理器源码](https://github.com/l62626266-maker/hy2-isp-manager/blob/1d3c912683abfec4bdde921337f3757f0abc1b0e/hy2-manager)。保留 `mode=preview` 只读预览；**需要安装这个开发版管理器时**，将第一行参数改成 `mode=install`。校验失败立即退出。两种模式都不替换 HY2 核心。
 
 ```bash
 (
-  set -e
+  mode=preview
+  set -eu
   f=$(mktemp)
   trap 'rm -f -- "$f"' EXIT
-  curl -qfsSL --proto '=https' --proto-redir '=https' --max-time 30 'https://raw.githubusercontent.com/l62626266-maker/hy2-isp-manager/2a28834b75910b5bcf0ac232ae547b7e91adf762/hy2-manager' -o "$f"
-  echo '2612a7ba1907a592834f4c6bfa0f77a0992b07d0652d48b505543df77372951d  '"$f" | sha256sum -c -
-  bash "$f" version
-  printf '11\n0\n0\n' | bash "$f" menu
-  bash "$f" health
+  curl -qfsSL --proto '=https' --proto-redir '=https' --max-time 60 'https://raw.githubusercontent.com/l62626266-maker/hy2-isp-manager/1d3c912683abfec4bdde921337f3757f0abc1b0e/hy2-manager' -o "$f"
+  printf '%s  %s\n' 'cb74128e7d54c449912bfa27718a804fd93a486a07a3a485a251918b1f4f6485' "$f" | sha256sum -c -
+  bash -n "$f"
+  if [ "$mode" = install ]; then
+    bash "$f" install-self
+    /usr/local/bin/hy2m version
+  else
+    bash "$f" version
+    bash "$f" help
+  fi
 )
 ```
 
-应看到 `0.3.0`、`11) 一键升级 / 回滚 / 校正端口` 和健康检查结果。之后再执行 `hy2-manager version` 显示原版本是正常的。需要保留新菜单时才执行下面的“只更新管理器”。
+## 新命令（示例以 root 执行）
+
+| 想做什么 | 命令 | 会发生什么 |
+|---|---|---|
+| 看节点状态、版本 | `hy2m status`、`hy2m version` | 不展示密码。 |
+| 检查系统与安全 | `hy2m check` | 查看 OS、CPU、内存、虚拟化、接口、SSH 默认设置、证书、服务、待更新包和重启标记，不执行升级或重启。软件数以本机 APT 索引为准。 |
+| 核对公网地址 | `hy2m env` / `hy2m env public` | 仅 public 查询 api.ipify.org；地址不同也可能是多出口，不自动假设 NAT 映射。 |
+| 测出口 | `hy2m test` / `hy2m test speed` | 向 Google、Cloudflare 各请求两次 HTTPS 204；speed 额外从 Cloudflare 下载 2 MB 样本，可能产生流量费用。不是客户端到 VPS 的 QUIC 测速。 |
+| 升级、回退 | `hy2m up core`、`hy2m back core` | 可将 core 换成 manager；省略目标时默认核心。只认正式发布。 |
+| 网络优化 | `hy2m tune` | 交互菜单，非交互时仅预览。下文说明各模式。 |
+| 增加 UDP 端口 | `hy2m port direct 8443` | 仅标准公网节点；保留原端口，更新导出端口。添加新监听会重启该节点，依赖 nftables；不代替安全组/UFW 放行。仅修正记录请用 sync-port。 |
+| 修改节点密码 | `hy2m passwd direct` | 生成新的随机密码，不接受命令行传密码。旧客户端需重新导入，运行 `hy2m show` 并确认后查看。 |
+| 查连接和流量 | `hy2m stats` | 默认关闭。用 `hy2m stats direct on` 开启、`hy2m stats direct off` 关闭，开关会重启这个节点。只查询该进程的回环接口，不展示用户或密钥。在线数是连接实例，TX/RX 是本次运行累计，不是账单。 |
+| 恢复节点 | `hy2m restore direct` | 恢复上一次 port、passwd、quic、stats 开关操作前的配置、记录和导出文件；有中断记录时优先恢复。不是整机恢复。 |
+| 查看本机防火墙 | `hy2m firewall` | 查看 UFW、firewalld、nftables 和 IPv4 iptables 线索。不会自动启用、清空或切换防火墙。 |
+| 维护 UFW | `hy2m firewall allow 8443` / `hy2m firewall remove 8443` | 只针对已启用的 UFW 和 UDP；只放行本工具节点已配置的端口，只删除本工具登记且标记为 hy2m 的规则。旧版无标记规则需人工处理。 |
+
+上述 direct 也可替换为已存在的 isp1 等节点 ID。修改前请用 `hy2m backup` 另做整套配置备份。节点运维会先检查服务，写入后验证，失败则尝试回退并复检。只留一个上次操作快照；其他工具改动文件后，不盲目覆盖。不要同时进行安装、换 ISP、升级、证书部署和还原。连续更改可能触发 systemd 的启动次数限制（新建服务默认每分钟 5 次），这时请等待至少一分钟并先运行 `hy2m health`。
 
 ## 支持环境
 
 - Debian 12 / 13
-- Ubuntu 22.04 / 24.04
+- Ubuntu 22.04 / 24.04 / 26.04（26.04 为适配目标，尚未完成全部安装验收）
 - amd64 / arm64
 - systemd
 - root 权限
 
 ## 已有节点：只更新管理器
 
-请解压可信来源的完整版本包，进入包含 `install.sh` 和 `hy2-manager` 的目录。先查看脚本，核对来自可信渠道的校验值，准备好 VPS 控制台。此版本是开发分支的预览版，尚未发布 v0.3.0 正式版。
+请解压可信来源的完整版本包，进入包含 `install.sh` 和 `hy2-manager` 的目录。先查看脚本，核对来自可信渠道的校验值，准备好 VPS 控制台。此版本是开发分支的预览版，尚未发布 v0.4.0 正式版。
 
 ```bash
 bash -n install.sh && bash -n hy2-manager
@@ -108,6 +139,10 @@ sudo hy2-manager check-update
 9. 备份当前配置
 10. 卸载
 11. 一键升级 / 回滚 / 校正端口
+12. 系统环境与安全检查
+13. 网络调优 / 恢复
+14. 节点运维 / 统计 / 防火墙
+15. 测试 VPS 出口延迟
 0. 退出
 ```
 
@@ -240,17 +275,23 @@ ISP 节点配置只定义 SOCKS5 outbound，并使用该 outbound 匹配 `all`�
 - Cloudflare Token；
 - SSH 私钥或 root 密码。
 
-## 网络优化
+## 网络调优与恢复
 
-脚本只设置保守参数。LXC、LXD、OpenVZ 等受限容器的 BBR、`net.core` 缓冲和真实 Swap 由宿主机管理，脚本会自动识别并安全跳过，不影响节点继续部署。受限容器若禁止 systemd mount namespace，服务会保留非 namespace 安全限制并省略不兼容的文件系统隔离项：
+默认不修改内核参数、接口 MTU、Swap 或 SSH。受限容器由宿主机管理，拒绝写入网络调优参数。系统上已有的旧版调优文件不会被删除。可按以下顺序评估，不要一口气应用所有模式：
 
-```text
-BBR + fq
-QUIC rmem_max/wmem_max = 16 MiB（完整 VM 且内核允许时）
-低内存且没有 Swap 时创建独立 Swap
+```bash
+hy2m test speed                      # 建立出口基线，记下结果
+hy2m tune smart --preview            # 只列出变化
+hy2m tune smart                      # 再次列出变化，等待确认
+hy2m test speed                      # 在尽量相同的条件下重测
+hy2m tune restore                    # 撤回本工具本次主机改动
 ```
 
-不安装魔改内核，不修改 SSH，不关闭密码登录，不清空系统防火墙。UFW 已启用时，只记录并在卸载时删除脚本自己新增的规则。
+- `smart`：内存小于 2 GiB 时套接字缓冲上限目标 16 MiB，否则 32 MiB。`latency`：保守目标 16 MiB。`bandwidth`：按内存选 16/32/64 MiB，内存至少 1.5 GiB 时也考虑 TCP 读写上限。上限不是预分配；只提高不足的值，不降低已有的较大缓冲。
+- 只有内核已提供 BBR、当前算法符合预期时才考虑 TCP BBR 和 fq 默认队列。不加载模块、不强改正在使用的网卡队列。默认队列可能要重新创建设备才生效。`env` 显示的是接口 MTU，不是端到端路径 MTU。
+- 调优前保存 `/etc/hy2-isp-manager/tuning.json`，单独写入 `/etc/sysctl.d/99-z-hy2m-profile.conf`，失败尝试恢复原参数。更换模式或卸载前先运行 `hy2m tune restore`。发现运行值、文件被其他工具改动时先人工核对。
+- **系统 TCP BBR 不等于 HY2 的 QUIC BBR。** 单节点执行 `hy2m quic direct smart`、`latency` 或 `bandwidth` 分别选标准、保守或激进预设，重启该节点。仅在实际使用 BBR 的方向生效，协商使用 Brutal 时不生效。撤销请用 `hy2m restore direct`，不是 `tune restore`。
+- 不保证任何模式一定提速。实测应包含客户端 QUIC、真实业务和丢包情况。低延迟和大带宽是配置取向，不是测速承诺。
 
 ## 安全和回滚
 
@@ -264,7 +305,7 @@ QUIC rmem_max/wmem_max = 16 MiB（完整 VM 且内核允许时）
 
 ## 测试
 
-离线维护测试：`python3 -B tests/maintenance.py`（模拟服务/故障，不调用真实 systemd，不下载核心）。集成测试仅限一次性 Linux 环境，不要在生产节点直接运行原有测试脚本。
+离线维护测试：`python3 -B tests/maintenance.py` 和 `python3 -B tests/operations.py`（模拟服务/故障，不调用真实 systemd，不下载核心）。`tests/linux-lifecycle.sh` 仅限 GitHub 托管的一次性测试机，使用回环地址、临时证书和两份按上游 SHA256 校验的真实核心。禁止在生产节点执行测试套件。
 
 其他测试：
 
@@ -282,7 +323,7 @@ shellcheck -x hy2-manager install.sh tests/run.sh
 - 公网 UDP 与 NAT 映射；
 - v2rayN 真机连接；
 - ISP 出口一致性和 UDP 能力；
-- 重启、升级、回滚和卸载。
+- 不同系统/架构的完整首次安装、运维、重启和卸载。
 
 ## 已知限制
 
