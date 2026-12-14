@@ -62,8 +62,9 @@ systemctl start "$unit"
 sleep 2
 $cli health
 pid=$(systemctl show "$unit" -p MainPID --value)
-# Local installation is checked before pinning the public bootstrap URL.
-bash install.sh --install-only
+# No installer directory: fetch the pinned manager and check its version and digest.
+installer=$(<install.sh)
+bash -c "$installer" installer --install-only
 cli=/usr/local/bin/hy
 [[ -L $cli && $(readlink -f "$cli") == /opt/hy2-isp-manager/hy2-manager ]]
 [[ $(/usr/local/bin/hy2m version) == "$($cli version)" && $($cli version) == 0.5.2 ]]

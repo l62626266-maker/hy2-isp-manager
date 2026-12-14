@@ -24,6 +24,8 @@ jobs:
           python3 -B tests/maintenance.py
           python3 -B tests/operations.py
           python3 -B tests/modes.py
+      - name: Windows helper offline contracts
+        run: pwsh -NoLogo -NoProfile -NonInteractive -File tests/client-check.ps1
       - name: ShellCheck
         run: shellcheck -x hy2-manager hy2-cert-guard install.sh install-cert-guard.sh tests/*.sh
       - name: Contract tests

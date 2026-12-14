@@ -3,7 +3,7 @@ set -Eeuo pipefail
 umask 077
 
 readonly VERSION="v0.5.2"
-readonly MANAGER_REF="v0.5.2"
+readonly MANAGER_REF="c5d8c4d816ba2bb3afeea11c4eff91d059fe0656"
 readonly REPO="l62626266-maker/hy2-isp-manager"
 readonly MANAGER_SHA256="306ec9e641b7d03d8d95a16bd67be2edc2ff4ca71a8d1775c604d31aad6975f9"
 
