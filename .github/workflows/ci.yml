@@ -23,16 +23,24 @@ jobs:
         run: |
           python3 -B tests/maintenance.py
           python3 -B tests/operations.py
+          python3 -B tests/modes.py
       - name: ShellCheck
         run: shellcheck -x hy2-manager hy2-cert-guard install.sh install-cert-guard.sh tests/*.sh
       - name: Contract tests
         run: bash tests/run.sh
       - name: Pinned Hysteria config smoke test
         run: bash tests/hysteria-config-smoke.sh
+      - name: Prepare isolated transport tests
+        if: github.event_name == 'push' && github.ref == 'refs/heads/v0.5.0-dev' && runner.environment == 'github-hosted'
+        run: sudo apt-get install -y --no-install-recommends nftables qrencode
       - name: Disposable systemd install, core upgrade and rollback
-        if: github.event_name == 'push' && github.ref == 'refs/heads/v0.4.0-dev' && runner.environment == 'github-hosted'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/v0.5.0-dev' && runner.environment == 'github-hosted'
         timeout-minutes: 8
         run: sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME bash tests/linux-lifecycle.sh --disposable
+      - name: Native HY2 client and server in a loopback-only namespace
+        if: github.event_name == 'push' && github.ref == 'refs/heads/v0.5.0-dev' && runner.environment == 'github-hosted'
+        timeout-minutes: 3
+        run: sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME unshare --net python3 -I -B tests/transport-smoke.py
       - name: Secret-pattern guard
         run: |
           if grep -RIE --exclude-dir=.git --exclude=ci.yml '(dns_cloudflare_api_token[[:space:]]*=[[:space:]]*[A-Za-z0-9_-]{20,}|hysteria2://[A-Fa-f0-9]{32,}@)' .; then

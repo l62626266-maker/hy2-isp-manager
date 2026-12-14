@@ -128,6 +128,13 @@ printf 'listen: :443,8443\n' >"$HYSTERIA_DIR/direct.yaml"
 ss() { return 0; }
 if port_free 8443 udp; then fail "reserve redirected UDP port"; else pass "reserve redirected UDP port"; fi
 check "unassigned UDP port available" port_free 8444 udp
+printf 'listen: :443,8443,20000-20099\n' >"$HYSTERIA_DIR/direct.yaml"
+for p in 20000 20024 20099; do
+  if port_free "$p" udp; then fail "reserve hopping port $p"; else pass "reserve hopping port $p"; fi
+done
+check "adjacent UDP port available" port_free 20100 udp
+printf 'HOP_RANGE=20000-20099\nHOP_INTERVAL=30\n' >>"$NODE_DIR/direct.env"
+if public_port_free 20004; then fail "reserve hopping mapping"; else pass "reserve hopping mapping"; fi
 
 # The sourced firewall_port function invokes these mocks by name inside this subshell.
 # shellcheck disable=SC2317

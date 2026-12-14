@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from maintenance import EMBEDDED, UNIT
 
 
-class Operations(unittest.TestCase):
+class OperationsFixture(unittest.TestCase):
     def setUp(self):
         m = self.m = ModuleType('hy2m_operations')
         exec(compile(EMBEDDED, 'hy2-manager/operations', 'exec'), vars(m))
@@ -58,6 +58,8 @@ class Operations(unittest.TestCase):
     def change(self, name, param=None):
         self.m.node_change(name, 'direct', param, True)
 
+
+class Operations(OperationsFixture):
     def test_tune_never_decreases_existing_ceilings(self):
         m = self.m
         old = {k:'50399232' for k in m.NET_KEYS[:2]}

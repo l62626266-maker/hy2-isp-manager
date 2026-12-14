@@ -4,7 +4,7 @@ set -Eeuo pipefail
 umask 077
 
 readonly APP_NAME="HY2 ISP Manager"
-readonly APP_VERSION="0.4.0"
+readonly APP_VERSION="0.5.0"
 readonly APP_DIR="${HY2M_APP_DIR:-/opt/hy2-isp-manager}"
 readonly STATE_DIR="${HY2M_STATE_DIR:-/etc/hy2-isp-manager}"
 readonly NODE_DIR="$STATE_DIR/nodes"
@@ -216,20 +216,31 @@ make_backup() {
 public_port_free() {
   local port=$1 f
   shopt -s nullglob
-  for f in "$NODE_DIR"/*.env; do grep -Fxq "PUBLIC_PORT=$port" "$f" && return 1; done
+  for f in "$NODE_DIR"/*.env; do
+    grep -Fxq "PUBLIC_PORT=$port" "$f" && return 1
+    if port_in_spec "$port" "$(awk -F= '/^HOP_RANGE=/ {print $2}' "$f")"; then return 1; fi
+  done
   return 0
+}
+port_in_spec() {
+  awk -F, -v port="$1" '{
+    for (i=1; i<=NF; i++) {
+      n=split($i,a,"-")
+      if (n==1 && a[1]==port || n==2 && a[1]<=port && port<=a[2]) hit=1
+    }
+  } END {exit !hit}' <<<"$2"
 }
 # Extra HY2 ports are NAT redirects, not independent sockets shown by ss.
 configured_ports() {
   [[ -f $1 ]] || return 0
-  awk '/^listen:[[:space:]]*:[0-9,]+[[:space:]]*(#.*)?$/ {sub(/^listen:[[:space:]]*:/,""); sub(/[[:space:]]+.*/,""); print;exit}' "$1"
+  awk '/^listen:[[:space:]]*:[0-9,-]+[[:space:]]*(#.*)?$/ {sub(/^listen:[[:space:]]*:/,""); sub(/[[:space:]]+.*/,""); print;exit}' "$1"
 }
 port_free() {
   local port=$1 proto=$2 cfg ports
   if [[ $proto == udp ]]; then
     for cfg in "$HYSTERIA_DIR"/direct.yaml "$HYSTERIA_DIR"/isp*.yaml; do
       ports=$(configured_ports "$cfg")
-      [[ ,$ports, != *",$port,"* ]] || return 1
+      if port_in_spec "$port" "$ports"; then return 1; fi
     done
     if ss -lunH | awk '{print $4}' | grep -Eq "(^|:)${port}$"; then return 1; fi
   else
@@ -444,7 +455,7 @@ create_direct() {
   if ! start_checked "$service" "$listen_port"; then systemctl disable --now "$service" >/dev/null 2>&1 || true; rm -f "$config" "/etc/systemd/system/$service" "$uri_file"; close_firewall "$listen_port" udp; die "直连节点启动失败，已回滚。"; fi
   save_node direct direct HY2-Direct "$listen_port" "$public_port" "$service" "$config" "$uri_file" "$mode"
   if [[ $mode == nat ]]; then warn "请确认服务商控制台已有：公网 UDP $public_port → 内部 UDP $listen_port"; fi
-  ok "直连节点已创建。"
+  ok "直连节点已创建。默认普通模式；可在菜单 16 调整混淆和端口跳跃。"
 }
 
 read_socks() {
@@ -546,7 +557,7 @@ create_isp() {
   printf 'SOCKS_EXIT_IP=%q\nSOCKS_UDP=%q\n' "$SOCKS_EXIT_IP" "$SOCKS_UDP" >>"$NODE_DIR/$id.env"
   if [[ $mode == nat ]]; then warn "请确认服务商控制台已有：公网 UDP $public_port → 内部 UDP $listen_port"; fi
   [[ $SOCKS_UDP == supported ]] || warn "该 ISP SOCKS5 不支持 UDP；网页 TCP/HTTPS 通常可用，必须使用 UDP 的应用可能失败。"
-  ok "ISP 全局节点已创建；配置只定义 ISP outbound，不会故障回退到 VPS。"
+  ok "ISP 全局节点已创建（普通模式，菜单 16 可调整）；配置只定义 ISP outbound，不会故障回退到 VPS。"
   unset SOCKS_PASS
 }
 
@@ -559,6 +570,7 @@ replace_isp() {
     warn "只能选择已存在的 ISP 节点，请重新输入。"
   done
   f="$NODE_DIR/$id.env"
+  local HOP_RANGE='' HOP_INTERVAL=''
   # shellcheck disable=SC1090
   source "$f"
   [[ ! -e $STATE_DIR/recovery/$id.pending ]] || die "请先执行 hy2m restore $id"
@@ -580,9 +592,17 @@ replace_isp() {
   if grep -q '^trafficStats:' "$old_config" && ! grep -qx '# hy2m stats begin' "$old_config"; then
     die "检测到自定义统计配置，拒绝覆盖。"
   fi
+  if grep -q '^obfs:' "$old_config" && ! grep -qx '# hy2m obfs begin' "$old_config"; then
+    die "检测到手写混淆配置，拒绝覆盖。"
+  fi
+  if [[ $old_ports == *-* || -n $HOP_RANGE ]]; then
+    [[ $HOP_RANGE =~ ^[0-9]+-[0-9]+$ && $old_ports == *",$HOP_RANGE" && $HOP_INTERVAL =~ ^[0-9]+$ ]] ||
+      die "跳跃记录不一致，拒绝覆盖。"
+  fi
   make_backup
   render_isp_config "$old_ports" "$auth" "$outbound" | awk -v mode="$saved_profile" '/^  bbrProfile:/ {$0="  bbrProfile: " mode} {print}' >"$tmp"
   awk '/^# hy2m stats begin$/,/^# hy2m stats end$/' "$old_config" >>"$tmp"
+  awk '/^# hy2m obfs begin$/,/^# hy2m obfs end$/' "$old_config" >>"$tmp"
   cp -a "$old_config" "$backup"
   install -o root -g hysteria -m 640 "$tmp" "$old_config"
   if ! start_checked "$old_service" "$old_listen"; then
@@ -590,6 +610,7 @@ replace_isp() {
   fi
   save_node "$id" isp "$old_name" "$old_listen" "$old_public" "$old_service" "$old_config" "$old_uri" "$old_mode"
   printf 'SOCKS_EXIT_IP=%q\nSOCKS_UDP=%q\n' "$SOCKS_EXIT_IP" "$SOCKS_UDP" >>"$f"
+  if [[ -n $HOP_RANGE ]]; then printf 'HOP_RANGE=%s\nHOP_INTERVAL=%s\n' "$HOP_RANGE" "$HOP_INTERVAL" >>"$f"; fi
   unset SOCKS_PASS
   ok "$old_name 已更换 ISP；HY2 链接和密码保持不变。"
 }
@@ -636,12 +657,17 @@ status_all() {
   if load_manager_optional; then printf '%s %s\n域名: %s\n网络类型: %s\n\n' "$APP_NAME" "$APP_VERSION" "$DOMAIN" "$NETWORK_MODE"
   else domain=$(legacy_domain || true); printf '%s %s\n%s\n\n' "$APP_NAME" "$APP_VERSION" "现有兼容节点视图${domain:+；域名: $domain}"; fi
   for f in "$NODE_DIR"/*.env; do
-    unset NAME SERVICE LISTEN_PORT PUBLIC_PORT CONFIG
+    unset NAME SERVICE LISTEN_PORT PUBLIC_PORT CONFIG HOP_RANGE HOP_INTERVAL
     # shellcheck disable=SC1090
     source "$f"
     printf '%-28s active=%-8s enabled=%-8s 内部/公网 UDP=%s/%s\n' "$NAME" "$(systemctl is-active "$SERVICE" 2>/dev/null || true)" "$(systemctl is-enabled "$SERVICE" 2>/dev/null || true)" "$LISTEN_PORT" "$PUBLIC_PORT"
     ports=$(configured_ports "${CONFIG:-}")
-    if [[ $ports == *,* ]]; then
+    if [[ -n ${CONFIG:-} && -r $CONFIG ]] && grep -qx '# hy2m obfs begin' "$CONFIG"; then
+      printf '  混淆：Salamander\n'
+    fi
+    if [[ -n ${HOP_RANGE:-} ]]; then
+      printf '  端口跳跃：UDP %s，客户端间隔 %s 秒（菜单 16 调整）\n' "$HOP_RANGE" "${HOP_INTERVAL:-未知}"
+    elif [[ $ports == *,* ]]; then
       printf '  服务端配置 UDP=%s；导出端口=%s。校正导出请使用菜单 11 → 6。\n' "$ports" "$PUBLIC_PORT"
     fi
     found=$((found + 1))
@@ -689,7 +715,9 @@ remove_node() {
   make_backup
   systemctl disable --now "$SERVICE"
   rm -f "/etc/systemd/system/$SERVICE" "$CONFIG" "$URI_FILE" "$f" "$STATE_DIR/recovery/$id.previous"
-  for p in ${ports//,/ }; do close_firewall "$p" udp; done
+  for p in ${ports//,/ }; do
+    if valid_port "$p"; then close_firewall "$p" udp; fi
+  done
   systemctl daemon-reload
   ok "节点 $id 已删除。"
 }
@@ -921,15 +949,8 @@ def validate(kind, path, expected):
 
 
 def listeners(config):
-    with config.open(encoding='utf-8') as f:
-        for line in f:
-            if line.startswith('listen:'):
-                match = re.fullmatch(r'listen:\s*:(\d+(?:,\d+)*)\s*(?:#.*)?', line)
-                need(match, '此版本只支持管理器生成的单端口或逗号分隔的端口列表')
-                ports = tuple(map(int, match[1].split(',')))
-                need(all(1 <= p <= 65535 for p in ports) and len(set(ports)) == len(ports), '监听端口无效')
-                return ports
-    raise Problem('找不到 HY2 监听端口')
+    return read_ports(config.read_bytes())
+
 
 
 def units():
@@ -950,8 +971,8 @@ def units():
     return result
 
 
-def redirected(rules, extra, base):
-    # Only a PREROUTING rule proves incoming traffic is mapped. OUTPUT is insufficient.
+def redirect_ranges(rules):
+    # nft names, counters and interval/set rendering vary by version. Never count OUTPUT.
     in_pre = False
     for line in rules.splitlines():
         if 'hook prerouting' in line:
@@ -959,10 +980,19 @@ def redirected(rules, extra, base):
         elif line.strip() == '}':
             in_pre = False
         elif in_pre:
-            r = re.search(r'udp dport (\d+)(?:-(\d+))?\s+redirect to :(\d+)\b', line)
-            if r and int(r[1]) <= extra <= int(r[2] or r[1]) and int(r[3]) == base:
-                return True
-    return False
+            match=re.search(r'\budp dport (\{[0-9,\s-]+\}|\d+(?:-\d+)?)\s+(?:counter(?: packets \d+ bytes \d+)?\s+)?redirect to :(\d+)\b',line)
+            if match:
+                for word in match[1].strip('{}').split(','):
+                    lo,hi=port_bounds(word.strip())
+                    yield lo,hi,int(match[2])
+
+
+def redirects_cover(ranges,ports,base):
+    remaining=set(ports)-{base}
+    for lo,hi,dest in ranges:
+        if dest==base:
+            remaining.difference_update(range(lo,hi+1))
+    return not remaining
 
 
 def healthy(expected):
@@ -984,10 +1014,10 @@ def healthy(expected):
         if not any(len(row.split()) >= 4 and row.split()[3].endswith(':'+str(base)) and
                    f'pid={pid},' in row for row in sockets):
             return False
-        for extra in set(ports) - {base}:
+        if len(ports)>1:
             if rules is None:
-                rules = command('nft', 'list', 'ruleset')
-            if not redirected(rules, extra, base):
+                rules=tuple(redirect_ranges(command('nft','list','ruleset')))
+            if not redirects_cover(rules,ports,base):
                 return False
     return True
 
@@ -1186,6 +1216,7 @@ def sync_port(node, port, yes):
     fields = dict(s.split(b'=', 1) for s in data.splitlines() if b'=' in s)
     need(fields.get(b'ID') == node.encode() and fields.get(b'URI_FILE') == os.fsencode(export), '记录路径或节点不一致')
     need(fields.get(b'NETWORK_MODE') == b'normal', 'NAT 节点需先单独核对服务商映射，不自动更改')
+    need(b'HOP_RANGE' not in fields,'请先关闭端口跳跃，再校正固定端口')
     for other in NODES.glob('*.env'):
         if other == state:
             continue
@@ -1222,7 +1253,8 @@ def sync_port(node, port, yes):
 def health_report():
     active = units()
     for unit, ports in active.items():
-        print(f'{unit}: UDP ' + ','.join(map(str, ports)))
+        print(f'{unit}: UDP ' + (','.join(map(str,ports)) if len(ports)<=8 else
+              f'{min(ports)} 等 {len(ports)} 个端口（详情见 hy2m status）'))
     need(healthy(active), '托管进程、UDP 监听或转发规则异常')
     print('服务和本机端口检查通过；公网 UDP 请使用外部设备单独验证。')
     cert = CONFIG/'tls/fullchain.pem'
@@ -1482,7 +1514,7 @@ import socket
 
 STAT_BLOCK = (rb'(?m)^# hy2m stats begin\ntrafficStats:\n  listen: 127\.0\.0\.1:(\d+)\n'
               rb'  secret: "([0-9a-f]{64})"\n# hy2m stats end\n')
-LISTEN_LINE = rb'(?m)^listen: :(\d+(?:,\d+)*)[ \t]*$'
+LISTEN_LINE = rb'(?m)^listen:[ \t]*:([0-9,-]+)[ \t]*(?:#[^\n]*)?$'
 
 
 def node_paths(node):
@@ -1496,11 +1528,258 @@ def node_paths(node):
 
 
 def read_ports(data):
-    hits = re.findall(LISTEN_LINE,data)
-    need(len(hits)==1,'不支持自定义监听格式，请手动核对')
-    ports = tuple(int(p) for p in hits[0].split(b','))
-    need(len(ports)==len(set(ports)) and all(1<=p<=65535 for p in ports),'无效的监听端口')
-    return ports
+    return expand_ports(listen_spec(data))
+
+
+# Optional transport settings. Only tagged configuration generated by this manager is edited.
+import getpass
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
+import warnings
+
+MAX_HOP_PORTS = 4096
+NODE_ID = r'direct|isp[1-9][0-9]*'
+KEY_PATTERN = r'[A-Za-z0-9._~!@#$^*-]{12,64}'
+OBFS_BLOCK = (rb'(?m)^# hy2m obfs begin\nobfs:\n  type: salamander\n  salamander:\n'
+              rb'    password: "([A-Za-z0-9._~!@#$^*-]{12,64})"\n# hy2m obfs end\n')
+AUTH_LINE = rb'(?m)^auth:\n  type: password\n  password: "([0-9a-f]{48})"$'
+HOP_RECORD = rb'(?m)^HOP_RANGE=([0-9]+-[0-9]+)\nHOP_INTERVAL=([0-9]+)\n'
+MODES = {'normal':'普通', 'obfs':'混淆', 'hop':'端口跳跃', 'both':'混淆＋端口跳跃'}
+
+
+def port_bounds(word):
+    need(re.fullmatch(r'[1-9][0-9]{0,4}(?:-[1-9][0-9]{0,4})?',word), '端口格式错误')
+    start,sep,end = word.partition('-')
+    lo,hi = int(start),int(end or start)
+    need(hi<=65535 and (not sep or lo<hi), '端口范围无效')
+    return lo,hi
+
+
+def expand_ports(spec):
+    ports = []
+    for word in spec.split(','):
+        lo,hi = port_bounds(word)
+        need(len(ports)+hi-lo+1 <= MAX_HOP_PORTS+8, '端口总数超出限制')
+        ports.extend(range(lo,hi+1))
+    need(len(ports)==len(set(ports)), '端口有重叠')
+    return tuple(ports)
+
+
+def listen_spec(config):
+    hits = re.findall(LISTEN_LINE,config)
+    need(len(hits)==1 and len(re.findall(rb'(?m)^listen:',config))==1,'请先核对节点监听格式')
+    spec = hits[0].decode('ascii')
+    expand_ports(spec)
+    return spec
+
+
+def mode_settings(config,state):
+    # Keep the original fixed ports. The only range we may remove is our recorded suffix.
+    spec=listen_spec(config)
+    hops=re.findall(HOP_RECORD,state)
+    need(len(hops)<=1 and len(re.findall(rb'(?m)^HOP_(?:RANGE|INTERVAL)=',state))==2*len(hops),
+         '跳跃状态记录不完整或重复')
+    span,seconds='',0
+    if hops:
+        span=hops[0][0].decode('ascii')
+        seconds=int(hops[0][1])
+        need(spec.endswith(','+span) and 5<=seconds<=3600,'监听和跳跃记录不一致')
+        spec=spec[:-(len(span)+1)]
+    need('-' not in spec,'不接管手写的端口范围')
+    keys=re.findall(OBFS_BLOCK,config)
+    need(len(keys)<=1 and len(re.findall(rb'(?m)^obfs\s*:',config))==len(keys) and
+         len(re.findall(rb'(?m)^# hy2m obfs (?:begin|end)$',config))==2*len(keys),
+         '混淆配置非本工具生成或内容损坏，不自动接管')
+    key=keys[0].decode('ascii') if keys else ''
+    return spec,span,seconds,key
+
+
+def managed_link(config,state,uri):
+    spec,span,seconds,key = mode_settings(config,state)
+    need(re.fullmatch(rb'hysteria2://[0-9a-f]{48}@[A-Za-z0-9.-]+:[0-9]{1,5}/\?[^\s#]+#[A-Za-z0-9._-]+\n?',uri),
+         '只支持管理器生成的标准链接，请检查导出文件')
+    parts=urlsplit(uri.decode('ascii').strip())
+    auth=re.findall(AUTH_LINE,config)
+    need(len(auth)==1 and secrets.compare_digest(parts.username.encode('ascii'),auth[0]),'节点认证信息和链接不一致')
+    public=re.findall(rb'(?m)^PUBLIC_PORT=([0-9]+)$',state)
+    need(len(public)==1 and parts.port and parts.port==int(public[0]), '导出端口不一致')
+    if b'NETWORK_MODE=normal' in state.splitlines():
+        need(parts.port in expand_ports(spec), '公网端口不是原有固定端口')
+    fields=parse_qsl(parts.query,keep_blank_values=True,strict_parsing=True)
+    params=dict(fields)
+    expected={'insecure':'0','sni':parts.hostname}
+    if key:
+        expected.update({'obfs':'salamander','obfs-password':key})
+    if span:
+        expected['mport']=span
+    need(len(fields)==len(params) and params.get('sni','').lower()==parts.hostname and
+         {**params,'sni':parts.hostname}==expected,'链接参数与节点不一致，拒绝导出或覆盖')
+    return parts,spec,span,seconds,key
+
+
+def render_link(parts,span,key,native=False):
+    # v2rayN expects a numeric authority port plus mport. The native URI uses a range instead.
+    query={'sni':parts.hostname,'insecure':'0'}
+    if key:
+        query.update({'obfs':'salamander','obfs-password':key})
+    if span and not native:
+        query['mport']=span
+    port=span if native and span else str(parts.port)
+    return f'hysteria2://{parts.username}@{parts.hostname}:{port}/?{urlencode(query,quote_via=quote)}#{parts.fragment}'
+
+
+def client_yaml(parts,span,seconds,key):
+    # The URI scheme has no hop interval. A full native client file preserves it exactly.
+    server=parts.hostname+':'+(span or str(parts.port))
+    data=[f'server: {json.dumps(server)}', f'auth: {json.dumps(parts.username)}',
+          'tls:',f'  sni: {json.dumps(parts.hostname)}','  insecure: false']
+    if span:
+        data+=['transport:','  type: udp','  udp:',f'    hopInterval: {seconds}s']
+    if key:
+        data+=['obfs:','  type: salamander','  salamander:',f'    password: {json.dumps(key)}']
+    data+=['socks5:','  listen: 127.0.0.1:10808']
+    return ('\n'.join(data)+'\n').encode('utf-8')
+
+
+def new_key():
+    with warnings.catch_warnings():
+        warnings.simplefilter('error',getpass.GetPassWarning)
+        try:
+            first=getpass.getpass('自定义混淆密码（12–64 位英文、数字或 ._~!@#$^*-）：')
+            need(re.fullmatch(KEY_PATTERN,first), '密码长度或字符不符合要求')
+            second=getpass.getpass('再次输入混淆密码：')
+        except (getpass.GetPassWarning,EOFError,OSError):
+            raise Problem('需要支持隐藏输入的本机终端') from None
+    need(secrets.compare_digest(first.encode(),second.encode()),'两次输入不一致')
+    return first
+
+
+def range_available(node,span,fixed):
+    lo,hi=port_bounds(span)
+    need(lo>=1024 and lo<hi and hi-lo+1<=MAX_HOP_PORTS,'请选择 1024–65535 之间的连续 2–4096 个端口')
+    need(lo>min(fixed) and not any(lo<=p<=hi for p in fixed), '范围必须高于主监听端口，且不能包含已有固定端口')
+    need(shutil.which('nft'), '端口跳跃需要 nftables；不会自动安装或启用防火墙')
+    for other in CONFIG.glob('*.yaml'):
+        if other.stem!=node:
+            trusted(other)
+            need(not any(lo<=p<=hi for p in listeners(other)), '其他节点已占用这个范围内的端口')
+    for other in NODES.glob('*.env'):
+        if other.stem!=node:
+            trusted(other,private=True)
+            ports=re.findall(rb'(?m)^PUBLIC_PORT=(\d+)$',other.read_bytes())
+            need(len(ports)==1 and not lo<=int(ports[0])<=hi,'其他节点公网端口冲突或记录不完整')
+    for line in command('ss','-Huan').splitlines():
+        columns=line.split()
+        need(len(columns)>=4,'无法检查本机 UDP 占用')
+        port=columns[3].rsplit(':',1)[-1]
+        need(port=='*' or (port.isdigit() and not lo<=int(port)<=hi),'范围内存在正在使用的 UDP 端口')
+    # Detect simple third-party destination translations. Do not modify the firewall here.
+    for low,high,dest in redirect_ranges(command('nft','list','ruleset')):
+        need(high<lo or low>hi or dest==min(fixed), '范围内有其他 UDP 转发规则')
+
+
+def plan_mode(node,before,mode,opts):
+    need(mode in MODES, '模式：normal / obfs / hop / both')
+    config,state,uri=before
+    parts,fixed,old_span,old_seconds,old_key=managed_link(config,state,uri)
+    obfs=mode in ('obfs','both')
+    hopping=mode in ('hop','both')
+    need(obfs or not (opts.custom_key or opts.new_key), '未开启混淆，不能设置混淆密码')
+    need(hopping or (opts.span is None and opts.interval is None), '未开启跳跃，不能指定范围或间隔')
+    span=''
+    if hopping:
+        need(b'NETWORK_MODE=normal' in state.splitlines(),'NAT 端口映射无法自动核实，不开启端口跳跃')
+        span=old_span if opts.span is None else opts.span
+        need(re.fullmatch(r'[1-9][0-9]{0,4}-[1-9][0-9]{0,4}',span), '请指定 --range 起始端口-结束端口')
+        seconds=(old_seconds or 30) if opts.interval is None else opts.interval
+        need(5<=seconds<=3600, '跳跃间隔应为 5–3600 秒')
+        if span!=old_span:
+            range_available(node,span,expand_ports(fixed))
+    key=''
+    if obfs:
+        if opts.custom_key:
+            key=new_key()
+        elif old_key and not opts.new_key:
+            key=old_key
+        else:
+            key=secrets.token_hex(24)
+        need(not secrets.compare_digest(key,parts.username), '请不要复用节点认证密码')
+    if key!=old_key:
+        config=re.sub(OBFS_BLOCK,b'',config)
+        if key:
+            block=('# hy2m obfs begin\nobfs:\n  type: salamander\n  salamander:\n'
+                   f'    password: {json.dumps(key)}\n# hy2m obfs end\n')
+            config=config.rstrip(b'\n')+b'\n'+block.encode('ascii')
+    if span!=old_span:
+        spec=fixed+(','+span if span else '')
+        config=re.sub(LISTEN_LINE,b'listen: :'+spec.encode('ascii'),config)
+    state=re.sub(HOP_RECORD,b'',state)
+    if span:
+        state=state.rstrip(b'\n')+f'\nHOP_RANGE={span}\nHOP_INTERVAL={seconds}\n'.encode('ascii')
+    uri=(render_link(parts,span,key)+'\n').encode('ascii')
+    managed_link(config,state,uri)
+    return config,state,uri
+
+
+def export_consent(message):
+    # stdout contains only the requested output. Never allow unattended --yes here.
+    try:
+        with open('/dev/tty',encoding='utf-8') as tty:
+            print(message+'，包含敏感凭据。确认？[y/N] ',end='',flush=True,file=sys.stderr)
+            need(tty.readline().strip().lower() in ('y','yes'), '已取消导出')
+    except OSError:
+        raise Problem('请在交互终端中确认导出') from None
+
+
+def export_nodes(target=None,fmt='v2rayn',txt=False,qr=False):
+    need(target in (None,'all') or re.fullmatch(NODE_ID,target), '无效节点 ID')
+    one=target not in (None,'all')
+    need(fmt in ('v2rayn','native','yaml'), '导出格式无效')
+    need(not qr or (one and not txt and fmt!='yaml'), '二维码只适用于一个节点的链接')
+    need(fmt!='yaml' or (one and not txt), '原生客户端配置请指定单个节点，不使用 --txt')
+    trusted(NODES,True,True)
+    trusted(EXPORT,True,True)
+    if not one and not (NODES/'direct.env').is_file():
+        print('注意：旧版兼容直连节点未纳入批量导出，请用菜单 5 → 6 单独查看。',file=sys.stderr)
+    nodes=[target] if one else [p.stem for p in NODES.glob('*.env') if re.fullmatch(NODE_ID,p.stem)]
+    nodes.sort(key=lambda x:0 if x=='direct' else int(x[3:]))
+    need(nodes, '没有托管节点；旧版兼容节点请使用菜单 5 的逐个查看')
+    output=None
+    if fmt=='yaml':
+        output=EXPORT/('client-'+target+'.yaml')
+    elif txt:
+        output=EXPORT/('hy2-'+(target if one else 'all')+'-'+fmt+'.txt')
+    if output:
+        need(not output.is_symlink(),'拒绝导出到符号链接')
+        if output.exists():
+            trusted(output,private=True)
+            need(output.stat().st_nlink==1,'拒绝覆盖硬链接')
+    destination=f'保存到 {output}（同名快照将覆盖）' if output else '显示在终端'
+    export_consent(f'将 {len(nodes)} 个节点{destination}')
+    links,notes=[],[]
+    for name in nodes:
+        need(not (NODES.parent/'recovery'/(name+'.pending')).exists(), '存在中断操作，请先恢复 '+name)
+        paths=node_paths(name)
+        config,state,uri=(p.read_bytes() for p in paths)
+        need(b'ID='+name.encode() in state.splitlines(),'节点记录与文件名不一致')
+        parts,_,span,seconds,key=managed_link(config,state,uri)
+        links.append(render_link(parts,span,key,fmt=='native'))
+        if span:
+            notes.append(f'{name}: UDP {span}，跳跃间隔 {seconds} 秒')
+    if output:
+        data=client_yaml(parts,span,seconds,key) if fmt=='yaml' else ('\n'.join(links)+'\n').encode('ascii')
+        write_atomic(output,data)
+        trusted(output,private=True)
+        need(output.read_bytes()==data,'导出文件校验失败')
+        print(f'已保存 {len(nodes)} 个节点：{output}（仅 root 可读，设置更改后请重新导出）')
+    else:
+        print('\n'.join(links),flush=True)
+        if qr:
+            need(shutil.which('qrencode'), '请先安装 qrencode')
+            result=subprocess.run(['qrencode','-t','ANSIUTF8'],input=links[0].encode('ascii'),stderr=subprocess.DEVNULL,timeout=10)
+            need(result.returncode==0,'二维码生成失败')
+    if notes and fmt!='yaml':
+        print(*notes,sep='\n',file=sys.stderr)
+        print('请核对客户端多端口设置。链接不含间隔，请在客户端设置；或导出原生 YAML。',file=sys.stderr)
 
 
 def local_stats(config):
@@ -1562,13 +1841,17 @@ def statistics(node):
             print(name+': 本机统计暂不可用，请检查节点运行状态。')
 
 
-def node_settings(node, action, param, before):
+def node_settings(node, action, param, before, opts=None):
     config, state, uri = before
     fields = dict(line.split(b'=',1) for line in state.splitlines() if b'=' in line)
     need(fields.get(b'ID') == node.encode() and fields.get(b'SERVICE')==('hy2m-'+node+'.service').encode(), '状态与服务不匹配')
     need(fields.get(b'URI_FILE') == os.fsencode(EXPORT/('hy2-'+node+'.txt')) and
          fields.get(b'CONFIG') == os.fsencode(CONFIG/(node+'.yaml')), '拒绝修改自定义文件布局')
     ports = read_ports(config)
+    if action=='mode':
+        return plan_mode(node,before,param,opts)
+    if action=='port':
+        need(b'HOP_RANGE' not in fields and '-' not in listen_spec(config),'请先关闭端口跳跃，再修改固定端口')
     if action == 'stats':
         need(param in ('on','off'), '用法：hy2m stats direct on|off')
         old = local_stats(config)
@@ -1642,7 +1925,7 @@ def fingerprint(files):
     return [hashlib.sha256(data).hexdigest() for data in files]
 
 
-def node_change(action,node,param,yes):
+def node_change(action,node,param,yes,opts=None):
     paths=node_paths(node)
     unit='hy2m-'+node+'.service'
     before=tuple(p.read_bytes() for p in paths)
@@ -1662,8 +1945,11 @@ def node_change(action,node,param,yes):
         need(len(after)==3 and record['node']==node and fingerprint(after)==record['hashes'], '节点备份无效')
         need(all(h==record['expected'][i] or (recovery and h==record['hashes'][i])
                  for i,h in enumerate(fingerprint(before))), '配置已另行修改，拒绝覆盖')
+        old_hop=mode_settings(after[0],after[1])
+        if old_hop[1] and (recovery or old_hop[1]!=mode_settings(before[0],before[1])[1]):
+            range_available(node,old_hop[1],expand_ports(old_hop[0]))
     else:
-        after=node_settings(node,action,param,before)
+        after=node_settings(node,action,param,before,opts)
     if before==after and not recovery:
         print('已是目标状态，无需改动。')
         return
@@ -1671,6 +1957,11 @@ def node_change(action,node,param,yes):
     active={unit:read_ports(after[0])}
     reload_node=before[0]!=after[0] or recovery
     detail='将短暂重启该节点。' if reload_node else '无需重启。'
+    if action=='mode':
+        _,span,seconds,_=mode_settings(after[0],after[1])
+        detail+='模式：'+MODES[param]+'。切换混淆或更换混淆密码后需重新导入客户端。'
+        if span:
+            detail+=f'跳跃 UDP {span}，客户端间隔 {seconds} 秒。请先核对云安全组和本机 UDP 放行；不自动开启 UFW。'
     if action=='quic':
         detail+='只更改 HY2 本地 BBR 预设；协商使用 Brutal 时不生效。'
     if action=='port':
@@ -1716,7 +2007,9 @@ def node_change(action,node,param,yes):
             raise Problem(f'自动恢复未完成，请检查后执行 hy2m restore {node}') from None
         reason = str(err) if isinstance(err, Problem) else type(err).__name__
         raise Problem('本次操作失败，已恢复原节点。原因：'+reason) from err
-    print('节点操作已完成。'+('请运行 hy2m show 重新导入并实测。' if before[2]!=after[2] else ''))
+    if action=='mode' and span:
+        print(f'请在客户端核对 {span}，间隔 {seconds} 秒；链接不能传递间隔，原生 YAML 可保留。')
+    print('节点操作已完成。'+('请运行 hy2m export 重新导入并实测。' if before[2]!=after[2] else ''))
 
 
 class SafeParser(argparse.ArgumentParser):
@@ -1728,11 +2021,19 @@ def main():
     import fcntl
     parser = SafeParser(prog='hy2m',allow_abbrev=False)
     parser.add_argument('action', choices=['check-update','upgrade','rollback','sync-port','health','install-self',
-                                           'env','test','check','tune','port','passwd','restore','quic','stats','firewall'])
+                                           'env','test','check','tune','port','passwd','restore','quic','stats','firewall','mode','export'])
     parser.add_argument('target', nargs='?')
     parser.add_argument('port', nargs='?')
     parser.add_argument('--preview',action='store_true')
     parser.add_argument('--yes', action='store_true')
+    parser.add_argument('--range',dest='span')
+    parser.add_argument('--interval',type=int)
+    key_policy=parser.add_mutually_exclusive_group()
+    key_policy.add_argument('--custom-key',action='store_true')
+    key_policy.add_argument('--new-key',action='store_true')
+    parser.add_argument('--format',choices=('v2rayn','native','yaml'))
+    parser.add_argument('--txt',action='store_true')
+    parser.add_argument('--qr',action='store_true')
     a = parser.parse_args()
     need(os.geteuid() == 0, '请使用 root')
     os.umask(0o077)
@@ -1744,7 +2045,18 @@ def main():
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise Problem('已有维护操作正在进行') from None
+    need(a.action=='mode' or (a.interval is None and a.span is None and not a.custom_key and not a.new_key),
+         '模式参数只能用于 mode')
+    need(a.action=='export' or not (a.format or a.txt or a.qr), '导出参数只能用于 export')
     need(not a.preview or a.action=='tune', '--preview 只适用于网络调优')
+    if a.action=='export':
+        need(a.port is None and not a.yes,'导出必须交互确认一次，不支持 --yes')
+        export_nodes(a.target,a.format or 'v2rayn',a.txt,a.qr)
+        return
+    if a.action=='mode':
+        need(a.target and a.port in MODES,'用法：hy2m mode direct normal|obfs|hop|both')
+        node_change('mode',a.target,a.port,a.yes,a)
+        return
     if a.action == 'sync-port':
         need(a.target and re.fullmatch('[0-9]{1,5}',a.port or ''), '用法：sync-port direct 8443')
         sync_port(a.target, int(a.port), a.yes)
@@ -1924,20 +2236,80 @@ reminders() {
   fi
 }
 
+pick_node() {
+  local title=$1 f id
+  local -a entries=()
+  for f in "$NODE_DIR"/direct.env "$NODE_DIR"/isp*.env; do
+    [[ -f $f ]] || continue
+    id=${f##*/}; id=${id%.env}
+    [[ $id =~ ^(direct|isp[1-9][0-9]*)$ ]] || continue
+    if [[ $id == direct ]]; then entries+=("$id" '直连节点'); else entries+=("$id" 'ISP 节点'); fi
+  done
+  if ((${#entries[@]} == 0)); then warn '还没有本工具管理的节点。'; return 1; fi
+  choose "$title" '请选择节点' "${entries[@]}"
+}
+
+export_menu() {
+  local c node
+  c=$(choose '节点导出' '全部链接每行一条，只确认一次；不要分享终端截图、二维码或导出文件' \
+    1 '一次显示全部链接（v2rayN）' 2 '全部保存为 TXT（v2rayN）' 3 '单个节点链接与二维码' \
+    4 '一次显示全部链接（HY2 原生）' 5 '原生客户端 YAML（含跳跃间隔）' 6 '原来逐个查看 / 旧版兼容节点' 0 '返回') || return
+  case $c in
+    1) maintenance export ;;
+    2) maintenance export --txt ;;
+    3) node=$(pick_node '链接与二维码') || return; maintenance export "$node" --qr ;;
+    4) maintenance export --format native ;;
+    5) node=$(pick_node '客户端 YAML') || return; maintenance export "$node" --format yaml ;;
+    6) show_nodes ;;
+    0) return ;;
+    *) warn '无效选择。' ;;
+  esac
+}
+
+mode_menu() {
+  local node mode key span interval
+  local -a options=()
+  node=$(pick_node '传输模式') || return
+  mode=$(choose '传输模式' '只修改所选节点；改变混淆后，原客户端必须同步修改' \
+    normal '普通（两项关闭，默认）' obfs '只开启混淆' hop '只开启端口跳跃' both '混淆＋端口跳跃' 0 '返回') || return
+  case $mode in
+    0) return ;;
+    normal|obfs|hop|both) ;;
+    *) warn '无效选择。'; return 1 ;;
+  esac
+  if [[ $mode == obfs || $mode == both ]]; then
+    key=$(choose '混淆密码' '独立于节点认证密码' keep '保留现有，没有则随机生成' new '重新随机生成' custom '手动输入（隐藏）') || return
+    case $key in
+      keep) ;;
+      new) options+=(--new-key) ;;
+      custom) options+=(--custom-key) ;;
+      *) return 1 ;;
+    esac
+  fi
+  if [[ $mode == hop || $mode == both ]]; then
+    span=$(ask '端口跳跃' 'UDP 范围，如 20000-20099（留空沿用已有范围）' '') || return
+    interval=$(ask '跳跃时间' '客户端间隔秒数 5–3600（留空沿用，首次默认 30）' '') || return
+    if [[ -n $span ]]; then options+=(--range "$span"); fi
+    if [[ -n $interval ]]; then options+=(--interval "$interval"); fi
+  fi
+  maintenance mode "$node" "$mode" "${options[@]}"
+}
+
 main_menu() {
   local c
   reminders
   while true; do
     c=$(choose "$APP_NAME $APP_VERSION" '请选择操作（旧菜单编号不变）' \
       1 '全新安装' 2 '创建/补建 HY2 直连节点' 3 '添加 ISP SOCKS5 全局节点' 4 '更换现有 ISP SOCKS5' \
-      5 '查看节点与二维码' 6 '查看状态' 7 '一键诊断' 8 '删除指定节点' 9 '备份当前配置' 10 '卸载' \
-      11 '一键升级 / 回滚 / 校正端口' 12 '系统环境与安全检查' 13 '网络调优 / 恢复' 14 '节点运维 / 统计 / 防火墙' 15 '测试 VPS 出口延迟' 0 '退出') || return
+      5 '批量导出 / TXT / 二维码' 6 '查看状态' 7 '一键诊断' 8 '删除指定节点' 9 '备份当前配置' 10 '卸载' \
+      11 '一键升级 / 回滚 / 校正端口' 12 '系统环境与安全检查' 13 '网络调优 / 恢复' 14 '节点运维 / 统计 / 防火墙' 15 '测试 VPS 出口延迟' \
+      16 '节点模式 / 混淆 / 端口跳跃' 0 '退出') || return
     case $c in
       1) run_menu_action initial_install ;;
       2) run_menu_action create_direct ;;
       3) run_menu_action create_isp ;;
       4) run_menu_action replace_isp ;;
-      5) run_menu_action show_nodes ;;
+      5) run_menu_action export_menu ;;
       6) run_menu_action status_all ;;
       7) run_menu_action diagnose ;;
       8) run_menu_action remove_node ;;
@@ -1948,6 +2320,7 @@ main_menu() {
       13) run_menu_action tune_menu ;;
       14) run_menu_action node_menu ;;
       15) run_menu_action maintenance test ;;
+      16) run_menu_action mode_menu ;;
       0) return ;;
       *) warn '无效选择。' ;;
     esac
@@ -1960,6 +2333,14 @@ usage() {
 $APP_NAME $APP_VERSION
 用法：
   sudo hy2m                              # 主菜单
+  sudo hy2m export [all|direct|isp1]     # 一次确认，显示链接，默认全部
+  sudo hy2m export --txt                # 全部导出为 root 专用 TXT
+  sudo hy2m export direct --qr          # 指定节点及二维码
+  sudo hy2m export --format native      # 官方 HY2 多端口链接
+  sudo hy2m export direct --format yaml # 原生客户端文件，含精确跳跃时间
+  sudo hy2m mode                        # 交互选择；新节点默认 normal
+  sudo hy2m mode direct normal|obfs|hop|both [--range 20000-20099] [--interval 30]
+  混淆默认保留已有密码或随机生成；--custom-key 隐藏输入，--new-key 重新随机生成。
   sudo hy2m up|back [core|manager]        # 升级 / 回滚
   sudo hy2m env [public]                 # 本机环境 / 可选公网地址核对
   sudo hy2m check                        # 只读安全检查
@@ -2000,8 +2381,16 @@ main() {
     back) shift; maintenance rollback "$@" ;;
     tune) if [[ $# -eq 1 ]] && is_tty; then tune_menu; else maintenance "$@"; fi ;;
     firewall) if [[ $# -eq 1 ]]; then maintenance firewall; else shift; firewall_port "$@"; fi ;;
+    mode) if [[ $# == 1 ]]; then mode_menu; else maintenance "$@"; fi ;;
+    export) maintenance "$@" ;;
+    show)
+      if [[ $# == 1 ]] && [[ ! -r $NODE_DIR/direct.env ]] && legacy_direct_available; then
+        show_nodes
+      else
+        shift; maintenance export "$@"
+      fi ;;
     env|check|test|port|passwd|restore|quic|stats|health|check-update|upgrade|rollback|sync-port) maintenance "$@" ;;
-    install-self) install_self ;; install) initial_install ;; create-direct) create_direct ;; add-isp) create_isp ;; replace-isp) replace_isp ;; show) show_nodes ;; status) status_all ;; diagnose) diagnose ;; backup) make_backup ;; remove-node) remove_node ;; uninstall) uninstall_all ;; menu) main_menu ;; *) usage; exit 2 ;;
+    install-self) install_self ;; install) initial_install ;; create-direct) create_direct ;; add-isp) create_isp ;; replace-isp) replace_isp ;; status) status_all ;; diagnose) diagnose ;; backup) make_backup ;; remove-node) remove_node ;; uninstall) uninstall_all ;; menu) main_menu ;; *) usage; exit 2 ;;
   esac
 }
 

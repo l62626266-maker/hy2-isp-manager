@@ -13,7 +13,7 @@ done
 if id hysteria >/dev/null 2>&1; then exit 3; fi
 bash install.sh --install-only
 cli=/usr/local/bin/hy2m
-[[ $($cli version) == 0.4.0 ]]
+[[ $($cli version) == 0.5.0 ]]
 $cli env >/dev/null
 export HY2M_SOURCE_ONLY=1 HY2M_HYSTERIA_VERSION=v2.12.2
 # shellcheck source=../hy2-manager

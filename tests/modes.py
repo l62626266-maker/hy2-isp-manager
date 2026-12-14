@@ -1,0 +1,244 @@
+"""Offline coverage of the exact transport and batch export implementation."""
+import contextlib
+import io
+import os
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
+
+from operations import OperationsFixture
+
+
+class Modes(OperationsFixture):
+    def setUp(self):
+        super().setUp()
+        self.export.write_bytes(self.before[2].replace(b'?insecure',b'?sni=example.invalid&insecure'))
+        self.before=self.files()
+        self.m.command.side_effect=None
+        self.m.command.return_value=''
+        self.m.export_consent=Mock()
+
+    def mode(self, name, span=None, seconds=None, node='direct', **kw):
+        args=SimpleNamespace(span=span,interval=seconds,custom_key=False,new_key=False)
+        vars(args).update(kw)
+        self.m.node_change('mode',node,name,True,args)
+
+    def query(self, uri=None):
+        return parse_qs(urlsplit(uri or self.export.read_text('ascii').strip()).query,strict_parsing=True)
+
+    def add_isp(self,index=1,port=1443):
+        m=self.m
+        name=f'isp{index}'
+        cfg,state,uri=m.CONFIG/(name+'.yaml'),m.NODES/(name+'.env'),m.EXPORT/('hy2-'+name+'.txt')
+        cfg.write_bytes(self.before[0].replace(b':443',b':'+str(port).encode())+b'outbounds:\n  - type: socks5\n')
+        state.write_bytes(b'ID='+name.encode()+b'\nSERVICE=hy2m-'+name.encode()+b'.service\nLISTEN_PORT='+str(port).encode()+
+                          b'\nPUBLIC_PORT='+str(port).encode()+b'\nNETWORK_MODE=normal\nCONFIG='+os.fsencode(cfg)+
+                          b'\nURI_FILE='+os.fsencode(uri)+b'\n')
+        uri.write_bytes(self.before[2].replace(b':443',b':'+str(port).encode()).replace(b'#test',b'#'+name.encode()))
+        return cfg,state,uri
+
+    def test_default_off_and_all_transitions(self):
+        m=self.m
+        self.mode('normal')
+        m.restart.assert_not_called()
+        self.mode('obfs')
+        first=self.query()['obfs-password'][0]
+        self.assertNotIn('mport',self.query())
+        self.assertEqual(self.query()['obfs'],['salamander'])
+        self.mode('both','20000-20009',12)
+        self.assertEqual(self.query()['obfs-password'][0],first)
+        self.assertEqual(self.query()['mport'],['20000-20009'])
+        self.assertEqual(m.listeners(self.cfg),(443,*range(20000,20010)))
+        self.mode('hop')
+        self.assertNotIn('obfs-password',self.query())
+        self.assertNotIn(b'obfs:',self.cfg.read_bytes())
+        self.mode('normal')
+        self.assertEqual(self.files(),self.before)
+        self.assertNotIn(first,self.output.getvalue())
+        self.assertNotIn(self.token.decode(),self.output.getvalue())
+
+    def test_interval_change_no_restart_and_recovery(self):
+        self.mode('hop','20000-20010')
+        after=self.files()
+        self.mode('hop',seconds=5)
+        self.assertIn(b'HOP_INTERVAL=5\n',self.state.read_bytes())
+        self.change('restore')
+        self.assertEqual(self.files(),after)
+        self.assertIn(b'HOP_INTERVAL=30\n',after[1])
+        self.m.restart.assert_called_once()
+
+    def test_custom_escaped_key_and_rekey(self):
+        key='Demo!@#$^*_-.123'
+        with patch.object(self.m.getpass,'getpass',side_effect=[key,key]):
+            self.mode('obfs',custom_key=True)
+        self.assertEqual(self.query()['obfs-password'],[key])
+        self.assertNotIn(key,self.export.read_text('ascii'))
+        self.assertNotIn(key,self.output.getvalue())
+        self.mode('obfs',new_key=True)
+        self.assertNotEqual(self.query()['obfs-password'],[key])
+        self.assertNotIn(key,self.cfg.read_text('ascii'))
+
+    def test_custom_key_failures_do_not_write(self):
+        for pair in [('abc','abc'),('twelve_chars_1','twelve_chars_2'),('invalid\ninput','invalid\ninput')]:
+            with patch.object(self.m.getpass,'getpass',side_effect=pair), self.assertRaises(self.m.Problem):
+                self.mode('obfs',custom_key=True)
+        self.assertEqual(self.files(),self.before)
+        self.m.restart.assert_not_called()
+
+    def test_bad_ranges_intervals_and_options(self):
+        for span in (None,'','0-1','443-9999','1024-1024','10000-9000','3000-8000','65535-65536',
+                     '2000 -3000','2000-2002,3000','2000-3000\n','001234-4000'):
+            with self.assertRaises(self.m.Problem):
+                self.mode('hop',span)
+        for seconds in (4,3601,0,-30):
+            with self.assertRaises(self.m.Problem):
+                self.mode('both','3000-3009',seconds)
+        with self.assertRaises(self.m.Problem):
+            self.mode('normal','3000-3009')
+        with self.assertRaises(self.m.Problem):
+            self.mode('hop','3000-3009',new_key=True)
+        self.assertEqual(self.files(),self.before)
+
+    def test_nat_and_missing_nft(self):
+        m=self.m
+        with patch.object(m.shutil,'which',return_value=None), self.assertRaisesRegex(m.Problem,'nft'):
+            self.mode('hop','20000-20100')
+        self.state.write_bytes(self.before[1].replace(b'normal',b'nat'))
+        with self.assertRaisesRegex(m.Problem,'NAT'):
+            self.mode('hop','20000-20100')
+        self.mode('obfs')
+        self.assertIn('obfs',self.query())
+
+    def test_conflicts_other_node_socket_and_forward(self):
+        m=self.m
+        self.add_isp(port=20001)
+        with self.assertRaisesRegex(m.Problem,'其他节点'):
+            self.mode('hop','20000-20009')
+        m.command.return_value='UNCONN 0 0 [::]:21000 [::]:*'
+        with self.assertRaisesRegex(m.Problem,'UDP'):
+            self.mode('hop','21000-21009')
+        m.command.side_effect=['','type nat hook prerouting priority dstnat;\nudp dport 21500-21599 redirect to :1443\n}']
+        with self.assertRaisesRegex(m.Problem,'转发'):
+            self.mode('hop','21599-21601')
+        self.assertEqual(self.files(),self.before)
+        m.restart.assert_not_called()
+
+    def test_redirect_match_requires_complete_prerouting_coverage(self):
+        m=self.m
+        rules='type nat hook prerouting priority dstnat;\nudp dport { 8443, 10000-10100 } counter packets 2 bytes 99 redirect to :443\n}'
+        ports=m.expand_ports('443,8443,10000-10100')
+        self.assertTrue(m.redirects_cover(m.redirect_ranges(rules),ports,443))
+        for broken in (rules.replace('10100','10099'),rules.replace('prerouting','output'),rules.replace(':443',':444')):
+            self.assertFalse(m.redirects_cover(m.redirect_ranges(broken),ports,443))
+        for invalid in ('443,443','443,20000-20100,20100','0,99','443,1-65535'):
+            with self.assertRaises(m.Problem):
+                m.expand_ports(invalid)
+
+    def test_dual_listen_and_isp_isolation(self):
+        m=self.m
+        cfg,_,uri=self.add_isp()
+        self.mode('both','28000-28005',node='isp1')
+        self.assertEqual(self.files(),self.before)
+        self.assertIn(b'outbounds:\n  - type: socks5',cfg.read_bytes())
+        self.assertIn('obfs',self.query(uri.read_text('ascii')))
+        self.cfg.write_bytes(self.before[0].replace(b':443',b':443,8443'))
+        previous=self.files()
+        self.mode('hop','28100-28106')
+        with self.assertRaises(m.Problem):
+            self.change('port','28102')
+        with self.assertRaises(m.Problem):
+            m.sync_port('direct',28103,True)
+        self.mode('normal')
+        self.assertEqual(self.files(),previous)
+
+    def test_failed_restart_recovers_all_three_files(self):
+        m=self.m
+        m.restart.side_effect=[m.Problem('failed'),None]
+        with self.assertRaisesRegex(m.Problem,'已恢复'):
+            self.mode('both','20000-20100')
+        self.assertEqual(self.files(),self.before)
+        self.assertFalse((self.root/'recovery/direct.pending').exists())
+
+    def test_password_rotation_retains_both_features(self):
+        self.mode('both','20000-20100')
+        query=self.query()
+        self.change('passwd')
+        self.assertEqual(self.query(),query)
+        self.assertNotIn(self.token,self.export.read_bytes())
+        self.m.managed_link(*self.files())
+
+    def test_batch_one_prompt_unique_line_order_and_snapshot(self):
+        m=self.m
+        self.add_isp(10,9010)
+        self.add_isp(2,9002)
+        self.mode('both','20000-20100',node='isp2')
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out):
+            m.export_nodes()
+        lines=out.getvalue().splitlines()
+        m.export_consent.assert_called_once()
+        self.assertEqual([urlsplit(l).fragment for l in lines],['test','isp2','isp10'])
+        self.assertEqual(self.query(lines[1])['mport'],['20000-20100'])
+        self.assertNotIn('obfs',self.query(lines[2]))
+        m.export_nodes('all',txt=True)
+        snapshot=m.EXPORT/'hy2-all-v2rayn.txt'
+        self.assertEqual(snapshot.read_text('ascii').splitlines(),lines)
+        if os.name=='posix':
+            self.assertEqual(snapshot.stat().st_mode&0o777,0o600)
+        self.assertNotIn(self.token.decode(),self.output.getvalue())
+
+    def test_cancelled_or_invalid_export_never_leaks_partial_links(self):
+        m=self.m
+        _,_,uri=self.add_isp()
+        m.export_consent.side_effect=m.Problem('cancel')
+        with self.assertRaises(m.Problem):
+            m.export_nodes(txt=True)
+        m.export_consent.side_effect=None
+        uri.write_bytes(uri.read_bytes()+b'\nextra data')
+        with self.assertRaises(m.Problem):
+            m.export_nodes()
+        self.assertNotIn(self.token.decode(),self.output.getvalue())
+        self.assertFalse((m.EXPORT/'hy2-all-v2rayn.txt').exists())
+
+    def test_native_link_and_complete_client_yaml(self):
+        m=self.m
+        self.mode('both','20000-20100',45)
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out):
+            m.export_nodes('direct','native')
+        self.assertIn(':20000-20100/?',out.getvalue())
+        self.assertNotIn('mport=',out.getvalue())
+        m.export_nodes('direct','yaml')
+        yaml=(m.EXPORT/'client-direct.yaml').read_text('ascii')
+        for expected in ('hopInterval: 45s','type: salamander','example.invalid:20000-20100','insecure: false','127.0.0.1:10808'):
+            self.assertIn(expected,yaml)
+        self.assertIn(self.query()['obfs-password'][0],yaml)
+        self.assertNotIn(self.query()['obfs-password'][0],self.output.getvalue())
+
+    def test_qr_uses_same_uri_via_stdin_only(self):
+        m=self.m
+        self.mode('both','21000-21080')
+        with patch.object(m.subprocess,'run',return_value=SimpleNamespace(returncode=0)) as qr:
+            m.export_nodes('direct',qr=True)
+        self.assertEqual(qr.call_args.args[0],['qrencode','-t','ANSIUTF8'])
+        self.assertEqual(qr.call_args.kwargs['input'],self.export.read_bytes().strip())
+        with self.assertRaises(m.Problem):
+            m.export_nodes('all',qr=True)
+
+    def test_refuse_unmanaged_or_inconsistent_settings(self):
+        m=self.m
+        self.cfg.write_bytes(self.before[0]+b'obfs:\n  type: custom\n')
+        with self.assertRaises(m.Problem):
+            self.mode('normal')
+        self.cfg.write_bytes(self.before[0])
+        self.mode('both','26000-26010')
+        self.state.write_bytes(self.state.read_bytes().replace(b'26010',b'26011'))
+        with self.assertRaises(m.Problem):
+            m.export_nodes()
+        with self.assertRaises(m.Problem):
+            self.mode('normal')
+
+
+if __name__=='__main__':
+    unittest.main()
