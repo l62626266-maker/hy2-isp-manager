@@ -32,6 +32,7 @@ class Operations(unittest.TestCase):
         m.trusted = Mock(side_effect=lambda f,*a,**kw: m.need(f.exists() and not f.is_symlink(), 'bad path'))
         m.command = Mock(side_effect=AssertionError('unexpected external command'))
         m.healthy = Mock(return_value=True)
+        self.real_restart = m.restart
         m.restart = Mock()
         m.reset_limits = Mock()
         self.paths = self.cfg, self.state, self.export = (m.CONFIG/'direct.yaml', m.NODES/'direct.env', m.EXPORT/'hy2-direct.txt')
@@ -199,6 +200,14 @@ class Operations(unittest.TestCase):
         self.assertEqual(self.files()[1:],self.before[1:])
         m.set_net.assert_not_called()
 
+    def test_report_systemd_start_limit_without_a_retry_loop(self):
+        m=self.m
+        m.command.side_effect=[m.Problem('restart denied'),'start-limit-hit\n']
+        with self.assertRaisesRegex(m.Problem,'systemd'):
+            self.real_restart({UNIT:(443,)})
+        self.assertEqual(m.command.call_count,2)
+        m.reset_limits.assert_not_called()
+
     def test_bad_health_or_failed_restart(self):
         m=self.m
         m.healthy.return_value=False
@@ -285,6 +294,8 @@ class Operations(unittest.TestCase):
             self.change('stats','off')
         with self.assertRaises(m.Problem):
             m.totals({'user':-1},{})
+        with self.assertRaises(m.Problem):
+            m.totals({}, {'user':{'rx':0}})
         self.assertEqual(m.totals({},{}),(0,0,0))
 
     def test_read_only_inventory_does_not_contact_external_services(self):

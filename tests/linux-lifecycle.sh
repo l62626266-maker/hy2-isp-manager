@@ -81,6 +81,10 @@ PY
 $cli stats direct on --yes
 $cli stats direct | grep -q '在线 0'
 $cli stats direct off --yes
+# A real unit allows five starts per minute. These independent cases intentionally
+# run back-to-back; reset only this healthy fixture's counter between test groups.
+$cli health
+systemctl reset-failed "$unit"
 previous=$(sha256sum "$uri")
 $cli passwd direct --yes
 [[ $(sha256sum "$uri") != "$previous" ]]
@@ -88,6 +92,8 @@ $cli restore direct --yes
 [[ $(sha256sum "$uri") == "$previous" ]]
 $cli quic direct latency --yes
 $cli restore direct --yes
+$cli health
+systemctl reset-failed "$unit"
 $cli back core --yes
 $cli health
 python3 -I -B - <<'PY'

@@ -129,6 +129,24 @@ ss() { return 0; }
 if port_free 8443 udp; then fail "reserve redirected UDP port"; else pass "reserve redirected UDP port"; fi
 check "unassigned UDP port available" port_free 8444 udp
 
+# Exercise the menu's authorization boundaries without accessing a real firewall.
+test_firewall() (
+  TEST_CONFIRM=yes
+  ufw_active() { return 0; }
+  ufw() { return 0; }
+  open_firewall() { [[ $1 == 8443 && $2 == udp ]]; }
+  close_firewall() { [[ $1 == 8443 && $2 == udp ]]; }
+  firewall_port allow 8443 || exit 1
+  if (firewall_port allow 8444 2>/dev/null); then exit 1; fi
+  if (firewall_port remove 8443 2>/dev/null); then exit 1; fi
+  printf '8443/udp\n' >"$FIREWALL_STATE"
+  firewall_port remove 8443 || exit 1
+  ufw_active() { return 1; }
+  if (firewall_port allow 8443 2>/dev/null); then exit 1; fi
+  return 0
+)
+check "firewall restricted to enabled and managed UDP" test_firewall
+
 # Existing pre-manager Direct nodes remain visible without manager.env.
 rm -f "$MANAGER_STATE" "$NODE_DIR"/*.env
 printf 'listen: :443\n' >"$LEGACY_CONFIG"

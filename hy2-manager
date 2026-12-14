@@ -1001,7 +1001,12 @@ def reset_limits(active):
 
 
 def restart(active):
-    command('systemctl', 'restart', *active, timeout=90)
+    try:
+        command('systemctl', 'restart', *active, timeout=90)
+    except Problem:
+        if any(probe('systemctl','show',name,'-p','Result','--value')=='start-limit-hit' for name in active):
+            raise Problem('连续启动次数达到 systemd 限制，请至少等待一分钟再操作') from None
+        raise
     consecutive = 0
     for _ in range(12):
         time.sleep(1)
@@ -1404,7 +1409,9 @@ def is_container():
 def tune(mode, yes=False, preview=False):
     need(mode in (*PROFILES, 'restore'), '模式：smart / latency / bandwidth / restore')
     restore = mode == 'restore'
-    trusted(PROFILE_STATE.parent,True)
+    if not preview or PROFILE_STATE.parent.exists():
+        need(PROFILE_STATE.parent.is_dir(), '请先完成节点安装，再应用网络调优')
+        trusted(PROFILE_STATE.parent,True)
     trusted(SYS_PROFILE.parent,True)
     need(not SYS_PROFILE.is_symlink() and not PROFILE_STATE.is_symlink(), '拒绝符号链接')
     if restore:
@@ -1673,6 +1680,7 @@ def node_change(action,node,param,yes):
     approve(f'{node}: {action} {param or ""}。{detail}', yes)
     need(before==tuple(p.read_bytes() for p in paths), '配置已变化，已取消')
     if not recovery:
+        need(not pending.is_symlink() and not backup.is_symlink(), '拒绝无效的恢复路径')
         folder.mkdir(mode=0o700,exist_ok=True)
         trusted(folder,True,True)
         snapshot={'node':node,'before':[base64.b64encode(b).decode() for b in before],
@@ -1706,7 +1714,8 @@ def node_change(action,node,param,yes):
             pending.unlink()
         except BaseException:
             raise Problem(f'自动恢复未完成，请检查后执行 hy2m restore {node}') from None
-        raise Problem('本次操作失败，已恢复原节点。') from err
+        reason = str(err) if isinstance(err, Problem) else type(err).__name__
+        raise Problem('本次操作失败，已恢复原节点。原因：'+reason) from err
     print('节点操作已完成。'+('请运行 hy2m show 重新导入并实测。' if before[2]!=after[2] else ''))
 
 
