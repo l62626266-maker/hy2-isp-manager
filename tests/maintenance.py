@@ -41,8 +41,12 @@ class Maintenance(unittest.TestCase):
         (m.CONFIG / 'direct.yaml').write_bytes(b'listen: :443,8443\n')
         self.uri = m.EXPORT/'hy2-direct.txt'
         self.env = m.NODES/'direct.env'
-        self.env.write_bytes(b'ID=direct\nNETWORK_MODE=normal\nPUBLIC_PORT=443\nLISTEN_PORT=443\nURI_FILE=' + os.fsencode(self.uri) + b'\n')
-        self.uri.write_bytes(b'hysteria2://placeholder@example.invalid:443/?sni=example.invalid&insecure=0#demo\n')
+        token=b'a'*48
+        cfg=m.CONFIG/'direct.yaml'
+        cfg.write_bytes(cfg.read_bytes()+b'auth:\n  type: password\n  password: "'+token+b'"\n')
+        self.env.write_bytes(b'ID=direct\nNETWORK_MODE=normal\nPUBLIC_PORT=443\nLISTEN_PORT=443\nSERVICE=hy2m-direct.service\n'
+                             b'CONFIG='+os.fsencode(cfg)+b'\nURI_FILE='+os.fsencode(self.uri)+b'\n')
+        self.uri.write_bytes(b'hysteria2://'+token+b'@example.invalid:443/?sni=example.invalid&insecure=0#demo\n')
         self.out = io.StringIO()
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
@@ -68,8 +72,8 @@ class Maintenance(unittest.TestCase):
     def test_installer_matches_distribution(self):
         installer = (ROOT/'install.sh').read_text('utf-8')
         self.assertIn('readonly MANAGER_SHA256="'+sha(MANAGER.read_bytes())+'"', installer)
-        self.assertEqual(self.m.version('manager', MANAGER), 'v0.5.0')
-        self.assertIn('readonly VERSION="v0.5.0"', installer)
+        self.assertEqual(self.m.version('manager', MANAGER), 'v0.5.1')
+        self.assertIn('readonly VERSION="v0.5.1"', installer)
         self.assertNotIn('\r', MANAGER.read_bytes().decode())
 
     def test_stable_numeric_and_components(self):
@@ -92,8 +96,8 @@ class Maintenance(unittest.TestCase):
             with self.assertRaises(m.Problem):
                 self.original_source('core','v2.14.0',data)
         m.fetch = Mock(return_value=(ROOT/'install.sh').read_text('utf-8'))
-        url, expected = self.original_source('manager','v0.5.0',{})
-        self.assertTrue(url.endswith('/v0.5.0/hy2-manager'))
+        url, expected = self.original_source('manager','v0.5.1',{})
+        self.assertTrue(url.endswith('/v0.5.1/hy2-manager'))
         self.assertEqual(expected,sha(MANAGER.read_bytes()))
         with self.assertRaises(m.Problem):
             self.original_source('manager','v0.3.1',{})
@@ -213,7 +217,7 @@ class Maintenance(unittest.TestCase):
     def test_manager_remote_upgrade_and_syntax_failure(self):
         m=self.m
         data=MANAGER.read_bytes()
-        m.release.return_value=('v0.5.0',{})
+        m.release.return_value=('v0.5.1',{})
         m.source.return_value=('url',sha(data))
         m.fetch.side_effect=lambda url, path:path.write_bytes(data)
         m.command=Mock(side_effect=m.Problem('bash -n'))
@@ -253,19 +257,22 @@ class Maintenance(unittest.TestCase):
         self.assertEqual(self.uri.read_bytes(),original.replace(b':443/',b':8443/'))
         self.assertIn(b'LISTEN_PORT=443',self.env.read_bytes())
         self.assertIn(b'PUBLIC_PORT=8443',self.env.read_bytes())
-        self.assertNotIn('placeholder',self.out.getvalue())
+        self.assertNotIn('a'*48,self.out.getvalue())
+        self.m.node_change('restore','direct',None,True)
+        self.assertEqual(self.uri.read_bytes(),original)
+        self.assertIn(b'PUBLIC_PORT=443',self.env.read_bytes())
         self.m.restart.assert_not_called()
 
     def test_port_sync_write_failure_restores_export(self):
         m=self.m
         before=self.uri.read_bytes()
-        real=m.write_atomic
-        def fail_on_state(path, data):
-            if path==self.env:
+        real=m.write_node_file
+        def fail_on_export(path, data):
+            if path==self.uri:
                 raise OSError('simulated disk error')
             real(path,data)
-        m.write_atomic=fail_on_state
-        with self.assertRaises(OSError):
+        m.write_node_file=fail_on_export
+        with self.assertRaisesRegex(m.Problem,'已恢复原节点'):
             m.sync_port('direct',8443,True)
         self.assertEqual(before,self.uri.read_bytes())
         self.assertIn(b'PUBLIC_PORT=443',self.env.read_bytes())

@@ -243,6 +243,128 @@ class Modes(OperationsFixture):
         with self.assertRaises(m.Problem):
             m.export_nodes('all',qr=True)
 
+    def legacy(self,value=b'Example_key.42',extra=b''):
+        config=self.before[0].replace(b':443\n',b':443,8443\n')
+        self.cfg.write_bytes(config+b'obfs:\n  type: salamander\n  salamander:\n    password: '+value+b'\n'+extra)
+
+    def test_unmarked_status_and_export(self):
+        m=self.m
+        m.describe_node('direct')
+        self.assertIn('混淆 关闭',self.output.getvalue())
+        self.legacy()
+        old=self.files()
+        m.describe_node('direct')
+        self.assertIn('混淆 开启（Salamander）',self.output.getvalue())
+        self.assertIn('端口跳跃 关闭',self.output.getvalue())
+        self.assertNotIn('Example_key.42',self.output.getvalue())
+        self.assertNotIn(self.token.decode(),self.output.getvalue())
+        m.export_nodes(txt=True)
+        uri=(m.EXPORT/'hy2-all-v2rayn.txt').read_text('ascii').strip()
+        self.assertEqual(self.query(uri)['obfs-password'],['Example_key.42'])
+        self.assertEqual(self.query(uri)['obfs'],['salamander'])
+        self.assertEqual(urlsplit(uri).port,443)
+        self.assertEqual(old,self.files())
+        m.restart.assert_not_called()
+
+    def test_one_time_port_all_formats(self):
+        m=self.m
+        self.legacy(b"'Example_key.42'")
+        before=self.files()
+        for fmt in ('native','v2rayn'):
+            with patch.object(m.subprocess,'run',return_value=SimpleNamespace(returncode=0)) as qr:
+                m.export_nodes('direct',fmt,qr=True,port=8443)
+                uri=qr.call_args.kwargs['input'].decode('ascii')
+                self.assertEqual(urlsplit(uri).port,8443)
+                self.assertEqual(self.query(uri)['obfs-password'],['Example_key.42'])
+                self.assertEqual(self.query(uri)['insecure'],['0'])
+        m.export_nodes('direct','yaml',port=8443)
+        yaml=(m.EXPORT/'client-direct.yaml').read_text('utf-8')
+        self.assertIn('"example.invalid:8443"',yaml)
+        self.assertIn('password: "Example_key.42"',yaml)
+        self.assertEqual(before,self.files())
+        m.restart.assert_not_called()
+
+    def test_temporary_port_requires_one_known_fixed_public_endpoint(self):
+        m=self.m
+        self.legacy()
+        for target,port in [('direct',0),('direct',65536),('direct',8444),(None,8443),('all',8443)]:
+            with self.assertRaises(m.Problem):
+                m.export_nodes(target,port=port)
+        self.state.write_bytes(self.before[1].replace(b'normal',b'nat'))
+        with self.assertRaises(m.Problem):
+            m.export_nodes('direct',port=8443)
+        self.state.write_bytes(self.before[1])
+        self.mode('both','20000-20010')
+        with self.assertRaises(m.Problem):
+            m.export_nodes('direct',port=8443)
+
+    def test_sync_backfills_legacy_and_restores_without_restart(self):
+        m=self.m
+        self.legacy()
+        original=self.files()
+        m.sync_port('direct',8443,True)
+        self.assertEqual(self.files()[0],original[0])
+        self.assertEqual(self.query()['obfs-password'],['Example_key.42'])
+        self.assertEqual(urlsplit(self.export.read_text('ascii')).port,8443)
+        self.change('restore')
+        self.assertEqual(original,self.files())
+        m.restart.assert_not_called()
+
+    def test_refuse_incomplete_ambiguous_or_custom_obfs(self):
+        m=self.m
+        for value in (b'alias',b'!Example_key.42',b'*Example_key.42',b'123456789012',b'0xabc123abcdef'):
+            self.legacy(value)
+            with self.assertRaises(m.Problem):
+                m.export_nodes()
+        for tail in (b'  another: field\n', b' # comment\n    password: x\n', b'obfs: {}\n',
+                     b'"obfs": {}\n',b'# hy2m obfs end\n',b'---\n'):
+            self.legacy(extra=tail)
+            before=self.files()
+            with self.assertRaises(m.Problem):
+                m.sync_port('direct',8443,True)
+            with self.assertRaises(m.Problem):
+                self.mode('normal')
+            self.assertEqual(before,self.files())
+        m.describe_node('direct')
+        self.assertIn('混淆 无法识别',self.output.getvalue())
+        self.assertNotIn('Example_key.42',self.output.getvalue())
+        m.restart.assert_not_called()
+
+    def test_unmarked_mode_requires_real_approval_for_replacement(self):
+        m=self.m
+        self.legacy(extra=b'# keep\nother: value\n')
+        original=self.files()
+        with self.assertRaisesRegex(m.Problem,'交互确认'):
+            self.mode('normal')
+        with self.assertRaisesRegex(m.Problem,'交互确认'):
+            self.mode('obfs',new_key=True)
+        self.assertEqual(original,self.files())
+        opts=SimpleNamespace(span=None,interval=None,custom_key=False,new_key=False)
+        with patch.object(m,'approve') as approve:
+            m.node_change('mode','direct','normal',False,opts)
+            self.assertIn('非本工具标记',approve.call_args.args[0])
+        self.assertNotIn(b'obfs:',self.cfg.read_bytes())
+        self.assertTrue(self.cfg.read_bytes().endswith(b'# keep\nother: value\n'))
+        self.change('restore')
+        self.assertEqual(original,self.files())
+
+    def test_unmarked_conflicting_link_never_reused(self):
+        m=self.m
+        self.legacy()
+        for extra in (b'&obfs=salamander',b'&obfs-password=wrong',b'&obfs=salamander&obfs-password=wrong',
+                      b'&insecure=1',b'&sni=example.invalid'):
+            self.export.write_bytes(self.before[2].replace(b'#test',extra+b'#test'))
+            with self.assertRaises(m.Problem):
+                m.export_nodes()
+        self.assertNotIn('hysteria2://',self.output.getvalue())
+
+    def test_unmarked_credentials_preserved_on_auth_rotation(self):
+        self.legacy(b'"Example_key.42"')
+        self.change('passwd')
+        self.assertEqual(self.query()['obfs-password'],['Example_key.42'])
+        self.assertNotIn(self.token,self.cfg.read_bytes())
+        self.assertNotIn('Example_key.42',self.output.getvalue())
+
     def test_refuse_unmanaged_or_inconsistent_settings(self):
         m=self.m
         self.cfg.write_bytes(self.before[0]+b'obfs:\n  type: custom\n')

@@ -98,7 +98,7 @@ def main():
     before=tuple(p.read_bytes() for p in paths)
     check(b'@example.invalid:38445/' in before[2],'wrong test fixture')
     for arg in ('export --txt','export direct --qr'):
-        result=subprocess.run(['script','-qec','/usr/local/bin/hy2m '+arg,'/dev/null'],input=b'y\n',
+        result=subprocess.run(['script','-qec','/usr/local/bin/hy2m '+arg,'/dev/null'],input=b'1\n',
                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=12)
         check(result.returncode==0,'interactive export failed')
     check((m.EXPORT/'hy2-all-v2rayn.txt').read_bytes()==before[2],'batch export mismatch')

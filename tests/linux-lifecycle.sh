@@ -12,8 +12,10 @@ for path in /opt/hy2-isp-manager /etc/hy2-isp-manager /etc/hysteria-hy2m /root/h
 done
 if id hysteria >/dev/null 2>&1; then exit 3; fi
 bash install.sh --install-only
-cli=/usr/local/bin/hy2m
-[[ $($cli version) == 0.5.0 ]]
+cli=/usr/local/bin/hy
+[[ -L $cli && $(readlink -f "$cli") == /opt/hy2-isp-manager/hy2-manager ]]
+[[ $(/usr/local/bin/hy2m version) == "$($cli version)" ]]
+[[ $($cli version) == 0.5.1 ]]
 $cli env >/dev/null
 export HY2M_SOURCE_ONLY=1 HY2M_HYSTERIA_VERSION=v2.12.2
 # shellcheck source=../hy2-manager
@@ -97,6 +99,7 @@ systemctl reset-failed "$unit"
 # Check the real installed CLI, guarded export and rollback for this node.
 $cli mode direct obfs --yes
 grep -qx '  type: salamander' "$cfg"
+$cli status | grep -F '混淆 开启（Salamander）' >/dev/null
 if $cli export --yes >/dev/null 2>&1; then exit 1; fi
 $cli restore direct --yes
 [[ $(sha256sum "$uri") == "$previous" ]]

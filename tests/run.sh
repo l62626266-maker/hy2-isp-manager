@@ -107,6 +107,11 @@ printf 'direct-uri\n' >"$EXPORT_DIR/direct.txt"; printf 'isp-uri\n' >"$EXPORT_DI
 printf 'direct-config\n' >"$HYSTERIA_DIR/direct.yaml"; printf 'isp-config\n' >"$HYSTERIA_DIR/isp1.yaml"
 save_node direct direct HY2-Direct 443 443 hy2m-direct.service "$HYSTERIA_DIR/direct.yaml" "$EXPORT_DIR/direct.txt" normal
 save_node isp1 isp HY2-ISP-Full 8443 8443 hy2m-isp1.service "$HYSTERIA_DIR/isp1.yaml" "$EXPORT_DIR/isp1.txt" normal
+[[ $(pick_node 'pick' <<<'2' 2>/dev/null) == isp1 ]] && pass "numeric node selection" || fail "numeric node selection"
+[[ $(choose 'test' 'mode' normal no obfs yes <<<'2' 2>/dev/null) == obfs ]] && pass "numeric mode selection" || fail "numeric mode selection"
+[[ $(choose 'test' 'key' keep keep new new <<<'' 2>/dev/null) == keep ]] && pass "safe key default" || fail "safe key default"
+check "numeric approval" confirm confirm <<<'1'
+if confirm confirm <<<''; then fail "empty denies"; else pass "empty denies"; fi
 TEST_CONFIRM=no
 confirm() { [[ $TEST_CONFIRM == yes ]]; }
 systemctl() { return 0; }
