@@ -69,13 +69,13 @@ def dotnet_import(uri,parts,span,key):
     $url = [System.Uri]$fixture.uri
     $q = [System.Web.HttpUtility]::ParseQueryString($url.Query)
     if ($url.Scheme -ne 'hysteria2' -or $url.IdnHost -ne 'example.invalid' -or
-        $url.Port -ne 38445 -or $url.UserInfo -cne $fixture.auth -or
+        $url.Port -ne $fixture.port -or $url.UserInfo -cne $fixture.auth -or
         $q['sni'] -ne 'example.invalid' -or $q['insecure'] -ne '0' -or
         [string]$q['mport'] -cne $fixture.span -or
         [string]$q['obfs'] -cne $fixture.obfs -or
         [string]$q['obfs-password'] -cne $fixture.key) {exit 2}
     """
-    data=dict(uri=uri.decode('ascii').strip(),auth=parts.username,span=span,key=key,obfs='salamander' if key else '')
+    data=dict(uri=uri.decode('ascii').strip(),auth=parts.username,span=span,key=key,port=parts.port,obfs='salamander' if key else '')
     proc=subprocess.run(['pwsh','-NoLogo','-NoProfile','-NonInteractive','-Command',code],
                         input=json.dumps(data).encode(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15)
     check(proc.returncode==0,'v2rayN URI field contract failed in .NET')
@@ -104,11 +104,28 @@ def main():
     check((m.EXPORT/'hy2-all-v2rayn.txt').read_bytes()==before[2],'batch export mismatch')
     with tempfile.TemporaryDirectory() as tmp:
         server,client=Path(tmp)/'server.yaml',Path(tmp)/'client.yaml'
-        for mode in ('normal','obfs','hop','both'):
+        for mode in ('normal','obfs','hop','both','legacy'):
             print('Testing transport: '+mode,flush=True)
             hop=mode in ('hop','both')
             opts=SimpleNamespace(custom_key=False,new_key=False,span='40100-40107' if hop else None,interval=5 if hop else None)
-            config,state,uri=m.node_settings('direct','mode',mode,before,opts)
+            if mode=='legacy':
+                # An old unmarked config with two ports and a base URI without obfs fields.
+                config=before[0].replace(b'listen: :38445\n',b'listen: :38445,38446\n')
+                config+=b'obfs:\n  type: salamander\n  salamander:\n    password: key-'+os.urandom(16).hex().encode()+b'\n'
+                state=before[1]
+                try:
+                    paths[0].write_bytes(config)
+                    result=subprocess.run(['script','-qec','/usr/local/bin/hy export direct --public-port 38446 --txt',
+                                           '/dev/null'],input=b'1\n',stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=12)
+                    check(result.returncode==0,'legacy export failed')
+                    uri=(m.EXPORT/'hy2-direct-v2rayn.txt').read_bytes()
+                    check(tuple(p.read_bytes() for p in paths)==(config,state,before[2]),'temporary export changed node')
+                    check(b'@example.invalid:38446/' in uri and b'&obfs=salamander&obfs-password=' in uri,'missing legacy fields')
+                    state=state.replace(b'PUBLIC_PORT=38445',b'PUBLIC_PORT=38446')
+                finally:
+                    paths[0].write_bytes(before[0])
+            else:
+                config,state,uri=m.node_settings('direct','mode',mode,before,opts)
             parts,_,span,seconds,key=m.managed_link(config,state,uri)
             dotnet_import(uri,parts,span,key)
             server.write_bytes(config)
@@ -118,7 +135,7 @@ def main():
                 b'tls:\n',b'tls:\n  ca: /etc/hysteria-hy2m/tls/fullchain.pem\n'))
             with core(binary,'server',server) as proc:
                 wait_for(proc,lambda: ':38445 ' in m.command('ss','-Hlun'),'HY2 server')
-                if hop:
+                if hop or mode=='legacy':
                     rules=m.command('nft','list','ruleset')
                     check(m.redirects_cover(m.redirect_ranges(rules),m.read_ports(config),38445),
                           'unverified native UDP forwarding')
@@ -128,7 +145,7 @@ def main():
                     if hop:
                         time.sleep(6)
                         round_trip()
-    print('All four native transport configurations passed on isolated loopback.')
+    print('All four modes and the legacy dual-port export passed on isolated loopback.')
 
 
 if __name__=='__main__':

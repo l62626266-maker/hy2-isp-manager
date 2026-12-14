@@ -7,16 +7,21 @@ set -Eeuo pipefail
 cd "$(dirname "$0")/.."
 unit=hy2m-direct.service
 for path in /opt/hy2-isp-manager /etc/hy2-isp-manager /etc/hysteria-hy2m /root/hy2-export \
-            /etc/systemd/system/$unit /etc/systemd/system/$unit.d /var/lib/hysteria /usr/local/bin/hy2m; do
+            /etc/systemd/system/$unit /etc/systemd/system/$unit.d /var/lib/hysteria /usr/local/bin/hy2m /usr/local/bin/hy; do
   [[ ! -e $path && ! -L $path ]] || exit 3
 done
-if id hysteria >/dev/null 2>&1; then exit 3; fi
-bash install.sh --install-only
-cli=/usr/local/bin/hy
-[[ -L $cli && $(readlink -f "$cli") == /opt/hy2-isp-manager/hy2-manager ]]
-[[ $(/usr/local/bin/hy2m version) == "$($cli version)" ]]
-[[ $($cli version) == 0.5.1 ]]
-$cli env >/dev/null
+if id hysteria >/dev/null 2>&1 || command -v hy >/dev/null; then exit 3; fi
+# Bootstrap a real, hash-pinned v0.5.0, never a moving branch.
+(
+  previous=$(mktemp)
+  trap 'rm -f -- "$previous"' EXIT
+  curl -qfsSL --proto '=https' --proto-redir '=https' --retry 2 --max-time 45 \
+    'https://raw.githubusercontent.com/l62626266-maker/hy2-isp-manager/3ea6e01c75dfd67ee330649f4fb7a4d5895e0f13/hy2-manager' -o "$previous"
+  printf '%s  %s\n' '91ecfb55c9a86b2698fbd6f74ea4cbe29df0dd53e1d8fb06c4acccebdf2b1b29' "$previous" | sha256sum -c -
+  bash "$previous" install-self
+)
+cli=/usr/local/bin/hy2m
+[[ $($cli version) == 0.5.0 && ! -e /usr/local/bin/hy ]]
 export HY2M_SOURCE_ONLY=1 HY2M_HYSTERIA_VERSION=v2.12.2
 # shellcheck source=../hy2-manager
 source ./hy2-manager
@@ -57,8 +62,19 @@ systemctl start "$unit"
 sleep 2
 $cli health
 pid=$(systemctl show "$unit" -p MainPID --value)
+# Remote bootstrap path: no installer directory, so it must fetch the pinned manager and check its hash.
+installer=$(<install.sh)
+bash -c "$installer" installer --install-only
+cli=/usr/local/bin/hy
+[[ -L $cli && $(readlink -f "$cli") == /opt/hy2-isp-manager/hy2-manager ]]
+[[ $(/usr/local/bin/hy2m version) == "$($cli version)" && $($cli version) == 0.5.1 ]]
+$cli env >/dev/null
+$cli back manager --yes
+[[ $($cli version) == 0.5.0 ]]
 bash install.sh --install-only
-[[ $(systemctl show "$unit" -p MainPID --value) == "$pid" ]]
+bash install.sh --install-only
+[[ $($cli version) == 0.5.1 && $(systemctl show "$unit" -p MainPID --value) == "$pid" ]]
+printf '%s\n' 'Manager 0.5.0 -> 0.5.1 -> 0.5.0 -> 0.5.1, repeat install and same PID passed.'
 # Install an independently hash-checked second release into the fixture's staging directory.
 (
   export HY2M_SOURCE_ONLY=1 HY2M_HYSTERIA_VERSION=v2.14.0 HY2M_HYSTERIA_BIN="$APP_DIR/candidate/hysteria"
