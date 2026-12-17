@@ -23,7 +23,7 @@
 固定版本发布后：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/l62626266-maker/hy2-isp-manager/v0.2.1/install.sh -o /tmp/hy2-install.sh
+curl -fsSL https://raw.githubusercontent.com/leahpiggy/hy2-isp-manager/v0.2.1/install.sh -o /tmp/hy2-install.sh
 bash -n /tmp/hy2-install.sh
 sudo bash /tmp/hy2-install.sh
 ```
@@ -31,7 +31,7 @@ sudo bash /tmp/hy2-install.sh
 也可以先克隆并检查：
 
 ```bash
-git clone https://github.com/l62626266-maker/hy2-isp-manager.git
+git clone https://github.com/leahpiggy/hy2-isp-manager.git
 cd hy2-isp-manager
 bash -n install.sh hy2-manager
 sudo bash install.sh
@@ -137,7 +137,7 @@ VPS 内部 UDP 监听端口
 固定版本安装：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/l62626266-maker/hy2-isp-manager/cert-guard-v0.1.0/install-cert-guard.sh -o /tmp/install-cert-guard.sh
+curl -fsSL https://raw.githubusercontent.com/leahpiggy/hy2-isp-manager/cert-guard-v0.1.0/install-cert-guard.sh -o /tmp/install-cert-guard.sh
 bash -n /tmp/install-cert-guard.sh
 sudo bash /tmp/install-cert-guard.sh
 ```
